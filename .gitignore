@@ -1,0 +1,21 @@
+# 密钥与本地配置，严禁入库
+config/secrets.local.json
+*.key
+.env
+
+# 固件本地 WiFi 凭据（不进仓库）
+firmware/robo_buddy/main/wifi_creds.h
+
+# 语音网关运行时文件
+gateway/.env
+gateway/logs/
+__pycache__/
+
+# 构建产物与依赖（可重新生成：idf.py build / idf.py reconfigure）
+firmware/robo_buddy/build/
+firmware/robo_buddy/managed_components/
+firmware/robo_buddy/log.robo_buddy.*.txt
+
+# 本地工具与临时文件
+.workbuddy/
+.DS_Store
