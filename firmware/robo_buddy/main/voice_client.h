@@ -31,7 +31,9 @@ typedef enum {
 typedef struct {
     uint8_t type;
     int32_t i1;
-    char text[512];
+    /* UI 气泡上限 TXT_MAX_CHARS=46 字（UTF-8 ≤138B），ASR/回复文本取
+     * 前 255B 截断显示足够；512B×12 深的事件队列会多占 3KB 内部堆 */
+    char text[256];
 } vc_event_t;
 
 /* 一次性初始化事件队列（幂等，常驻不随 voice_client_stop 销毁）：

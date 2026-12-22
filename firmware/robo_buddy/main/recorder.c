@@ -39,10 +39,13 @@ esp_err_t recorder_init(void)
         s_sp = heap_caps_malloc((size_t)MAX_CHUNKS * CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
     if (!s_pre_ring) {
-        s_pre_ring = malloc((size_t)PREROLL * CHUNK);
+        /* 预滚环 9.6KB：必须显式走 PSRAM。≤16KB 的 malloc 受
+         * CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=16384 影响会优先吃内部 RAM，
+         * 而 19.2KB×2 是内部堆最大的闲杂占用（2026-12-22 内存预算审计） */
+        s_pre_ring = heap_caps_malloc((size_t)PREROLL * CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
     if (!s_pre_out) {
-        s_pre_out = malloc((size_t)PREROLL * CHUNK);
+        s_pre_out = heap_caps_malloc((size_t)PREROLL * CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
     if (!s_sp || !s_pre_ring || !s_pre_out) {
         ESP_LOGE(TAG, "alloc failed sp=%p ring=%p out=%p", s_sp, s_pre_ring, s_pre_out);
