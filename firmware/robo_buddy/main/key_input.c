@@ -4,6 +4,7 @@
 #include "driver/gpio.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "voice_client.h"
 
 static const char *TAG = "KEY";
 
@@ -29,8 +30,19 @@ typedef struct {
 static key_input_cb_t s_cb = NULL;
 static volatile bool s_slow_poll = false;
 
-/* 慢轮询周期：浅睡激活时按键已由 GPIO 唤醒兜底，这里只做兜底扫描 */
-#define SLOW_POLL_MS  300
+/* 按键 ISR（武装期生效）：任意键按下即投触摸唤醒脉冲，让堵在主循环等待里的
+ * 主循环立即醒来跑 screen_off_touch_poll 的按键电平兜底 → 唤醒屏幕。
+ * 没有它：主循环武装期 5s 一轮，按下唤醒最多延迟 5s。 */
+static void IRAM_ATTR key_wake_isr(void *arg)
+{
+    (void)arg;
+    voice_client_post_touch_isr();
+}
+
+/* 慢轮询周期：浅睡武装时按键已由 GPIO 电平唤醒兜底 + ISR 唤醒脉冲（见下方
+ * key_isr），这里只做双击时序兜底扫描。1000→5000ms：与主循环等待周期同步拉长，
+ * 否则按键任务每 1s 醒一次仍会把浅睡切碎（timer 唤醒的大头）。 */
+#define SLOW_POLL_MS  5000
 
 void key_input_set_slow_poll(bool slow)
 {
@@ -133,6 +145,30 @@ esp_err_t key_input_start(key_input_cb_t on_double_click)
         ESP_LOGE(TAG, "boot gpio config failed: %s", esp_err_to_name(err));
         return err;
     }
+
+    /* 按键按下 ISR：仅作为唤醒脉冲（去抖由 key_task 轮询负责）。
+     * PWR 按下为上升沿，BOOT 按下为下降沿。ISR 常开：亮屏期间多投一个
+     * VC_EV_TOUCH 无害（touch_activity 只在熄屏时有动作）；武装期靠它消除
+     * 主循环 5s 等待带来的按键唤醒延迟。 */
+    /* GPIO ISR service 通常已被触摸驱动装过（esp_lv_adapter 注册触摸中断时）。
+     * 直接重装会在 IDF 驱动里打 E 级日志，所以先探测 service 是否已初始化：
+     * 给一个未挂 handler 的 dummy handler add/remove 探测，失败才 install。 */
+    err = gpio_isr_handler_add(GPIO_NUM_1, key_wake_isr, NULL);
+    if (err == ESP_ERR_INVALID_STATE) {
+        /* service 未装：装一次（key_input 是第一个用户） */
+        err = gpio_install_isr_service(0);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "gpio isr service install failed: %s", esp_err_to_name(err));
+            return err;
+        }
+    }    /* 正式挂按键 handler（GPIO_NUM_1 是探测残留，覆盖为正式按键） */
+    gpio_isr_handler_remove(GPIO_NUM_1);
+    gpio_isr_handler_add(PWR_GPIO, key_wake_isr, NULL);
+    gpio_isr_handler_add(BOOT_GPIO, key_wake_isr, NULL);
+    gpio_set_intr_type(PWR_GPIO, GPIO_INTR_POSEDGE);
+    gpio_set_intr_type(BOOT_GPIO, GPIO_INTR_NEGEDGE);
+    gpio_intr_enable(PWR_GPIO);
+    gpio_intr_enable(BOOT_GPIO);
 
     if (xTaskCreate(key_task, "key_input", 3072, NULL, 3, NULL) != pdPASS) {
         ESP_LOGE(TAG, "key task create failed");

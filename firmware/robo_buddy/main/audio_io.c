@@ -6,8 +6,10 @@
 static const char *TAG = "AUDIO";
 
 #define AUDIO_VOLUME_PCT   100
-/* ES7210 最大档位 37.5dB（原 30dB 拾音距离太近，远一点/小声就收不到） */
-#define AUDIO_MIC_GAIN_DB  37.0f
+/* ES7210 增益档位是离散的：0~30dB 按 3dB 步进，之后只有 34.5/36/37.5dB。
+ * 30dB（旧值）拾音太近，37.5dB（上一版）周边声音全收进来。
+ * 34.5dB 为中间档，目标拾音距离 30~60cm（2026-12-22）。 */
+#define AUDIO_MIC_GAIN_DB  34.5f
 
 static esp_codec_dev_handle_t s_spk = NULL;
 static esp_codec_dev_handle_t s_mic = NULL;

@@ -190,6 +190,48 @@ void wifi_mgr_set_ps(bool enable)
     }
 }
 
+void wifi_mgr_set_ps_level(int level)
+{
+    if (!s_inited) return;
+    esp_err_t err = esp_wifi_set_ps((level >= 1) ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "set_ps_level(%d) failed: %s", level, esp_err_to_name(err));
+    } else {
+        ESP_LOGI(TAG, "wifi ps level -> %s", (level >= 1) ? "MAX_MODEM (deep)" : "MIN_MODEM");
+    }
+}
+
+/* WiFi 硬件级开关（熄屏深睡用）：
+ * - off：esp_wifi_stop()，WiFi 任务停跑、radio 断电，不再产生任何 WiFi 唤醒
+ *   （电池实测 WiFi 唤醒占浅睡唤醒 64%，是熄屏掉电主因，见 2026-12-22 日志）
+ * - on：esp_wifi_start()，回到初始 STA 状态（IDLE），由上层重新发起连接
+ * 注意：start() 后 s_sta_state 归 IDLE、需要重连（约 2~5s），由 net 状态机驱动。 */
+esp_err_t wifi_mgr_power_off(void)
+{
+    if (!s_inited) return ESP_ERR_INVALID_STATE;
+    esp_err_t err = esp_wifi_stop();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "wifi stop failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    s_sta_state = WIFI_STA_IDLE;
+    s_reason = -1;
+    ESP_LOGI(TAG, "wifi powered off (deep sleep power save)");
+    return ESP_OK;
+}
+
+esp_err_t wifi_mgr_power_on(void)
+{
+    if (!s_inited) return ESP_ERR_INVALID_STATE;
+    esp_err_t err = esp_wifi_start();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "wifi start failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    ESP_LOGI(TAG, "wifi powered on, reconnecting");
+    return ESP_OK;
+}
+
 esp_err_t wifi_mgr_init(void)
 {
     if (s_inited) return ESP_OK;

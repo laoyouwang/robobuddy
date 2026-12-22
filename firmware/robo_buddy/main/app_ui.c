@@ -9,6 +9,7 @@
 #include "app_ui.h"
 #include "battery.h"
 #include "voice_client.h"
+#include "font_check.h"
 
 static const char *TAG = "UI";
 
@@ -65,10 +66,9 @@ extern const uint8_t img_play1_jpg_end[] asm("_binary_img_play1_jpg_end");
  * 也比 PWR 键长按约 6s 的 AXP2101 硬件关机短。 */
 #define LONG_PRESS_REPROV_MS 3000
 
-/* 电量状态条：放在顶部偏左的纯背景空白区（底图 (116,38)~(196,57) 为米色背景，
- * 不压狗耳/狗脸/底部气泡；圆边安全区内，不可点击、不拦截触摸事件）。 */
-#define BATT_X 118
-#define BATT_Y 34
+/* 电量状态条：底部居中（气泡下方还有约 78px 底图空白区），跟随气泡同款胶囊样式。
+ * 用对齐方式定位而非固定坐标，屏幕尺寸变化也不用改坐标。 */
+#define BATT_BOTTOM_Y  (-6)
 
 LV_FONT_DECLARE(lv_font_montserrat_16)
 
@@ -86,17 +86,23 @@ static char s_text[384];
 /* 息屏状态（brightness 直接调 BSP，不占内部 RAM） */
 static bool s_scr_off = false;
 static int s_scr_level = SCR_BRIGHT_ON;
-static bool s_touch_flag = false; /* LVGL 线程置位，主循环取走 */
-static int64_t s_wake_ms = 0;     /* 最近一次由灭屏唤醒的时间，吞掉这次唤醒的 CLICKED */
+/* s_touch_flag 由 LVGL adapter 任务置位、主循环读取；其余三个标志在事件回调
+ * （adapter 任务上下文）与 wake/sleep（主循环上下文）之间传递，统一 volatile
+ * 防编译器把跨任务读写缓存在寄存器里 */
+static volatile bool s_touch_flag = false; /* LVGL 线程置位，主循环取走 */
+static volatile int64_t s_wake_ms = 0;     /* 最近一次由灭屏唤醒的时间，吞掉这次唤醒的 CLICKED */
 static volatile bool s_touch_irq = false; /* 触摸 GPIO 中断置位：LVGL 暂停时用于唤醒屏幕 */
-static bool s_wake_press = false;         /* 唤醒屏幕的那次按压还在进行（整次按压都不触发业务） */
-static bool s_swallow_click = false;      /* 明确吞掉本次按压松手后 LVGL 补发的 CLICKED（长按尾巴/唤醒按压） */
+static volatile bool s_wake_press = false;         /* 唤醒屏幕的那次按压还在进行（整次按压都不触发业务） */
+static volatile bool s_swallow_click = false;      /* 明确吞掉本次按压松手后 LVGL 补发的 CLICKED（长按尾巴/唤醒按压） */
 
 static void IRAM_ATTR on_touch_irq(esp_lcd_touch_handle_t tp, void *user_ctx)
 {
     (void)tp;
     (void)user_ctx;
     s_touch_irq = true;
+    /* ISR 唤醒脉冲：主循环熄屏浅睡武装期堵在事件队列等待（1s 一轮），
+     * 置 bool 它看不见；直接投队列让它立刻醒来处理触摸唤醒（触摸 ISR 安全） */
+    voice_client_post_touch_isr();
 }
 
 /* 按 UTF-8 字符数截断，避免把多字节汉字截半；超出时补省略号 */
@@ -718,12 +724,12 @@ esp_err_t app_ui_init(void)
     lv_obj_align(s_lbl, LV_ALIGN_TOP_MID, 0, 0);
     strlcpy(s_text, "连接中…", sizeof(s_text));
 
-    /* 电量状态条：顶部偏左空白区的小胶囊，不可点击、不参与事件，不遮挡狗脸和气泡 */
+    /* 电量状态条：底部居中的小胶囊，不可点击、不参与事件，不遮挡狗脸和气泡 */
     s_batt = lv_obj_create(scr);
     lv_obj_remove_flag(s_batt, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_remove_flag(s_batt, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_size(s_batt, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-    lv_obj_set_pos(s_batt, BATT_X, BATT_Y);
+    lv_obj_align(s_batt, LV_ALIGN_BOTTOM_MID, 0, BATT_BOTTOM_Y);
     lv_obj_set_style_radius(s_batt, 12, 0);
     lv_obj_set_style_bg_color(s_batt, lv_color_make(252, 240, 228), 0);
     lv_obj_set_style_bg_opa(s_batt, 200, 0);
@@ -831,6 +837,7 @@ void app_ui_set_text(const char *text)
     soft_wrap(fitted, font, LBL_W, max_lines, wrapped, sizeof(wrapped));
     if (strcmp(s_text, wrapped) == 0) return;
     strlcpy(s_text, wrapped, sizeof(s_text));
+    font_check_live("set_text"); /* 诊断：文字更新时校验字体数据（数据坏则 PSRAM 读坏） */
     bsp_display_lock(-1);
     lv_obj_set_style_text_font(s_lbl, font, 0);
     lv_obj_set_style_text_line_space(s_lbl, (font == &ui_font_22) ? 3 : 4, 0);

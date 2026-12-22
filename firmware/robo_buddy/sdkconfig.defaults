@@ -23,6 +23,10 @@ CONFIG_PM_ENABLE=y
 CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
 # 浅睡诊断：注册 PM light sleep enter/exit 回调，统计真实进入浅睡次数/时长（见 main/sleep_diag.c）
 CONFIG_PM_LIGHT_SLEEP_CALLBACKS=y
+# 浅睡诊断：esp_timer_dump 输出定时器名字（诊断用，定位碎片化后可关）
+CONFIG_ESP_TIMER_PROFILING=y
+# USB Serial/JTAG 连着主机时由 IDF 自动持 NO_LIGHT_SLEEP 锁，防止浅睡掉 USB
+CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y
 # 注：tickless idle 开启后，IDF 的 ESP_SLEEP_GPIO_RESET_WORKAROUND 会自动选中
 # CONFIG_PM_SLP_DISABLE_GPIO=y。当前 light_sleep_enable=false 不真正进 light sleep，
 # 但后续开启自动 light sleep 前需确认触摸 INT(GPIO11)/按键 GPIO 的睡眠配置（gpio_sleep_sel_dis）。

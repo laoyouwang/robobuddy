@@ -25,6 +25,7 @@
 #include "key_input.h"
 #include "battery.h"
 #include "sleep_diag.h"
+#include "font_check.h"
 
 static const char *TAG = "APP";
 
@@ -37,6 +38,8 @@ static const char *TAG = "APP";
 /* 连续对话：点一次进入“对话模式”，每轮回复播完后自动继续听下一句，
  * 直到连续 CONV_IDLE_MS 没有语音输入才退出；对话中触摸屏幕也会退出。 */
 #define CONV_IDLE_MS          12000
+/* TTS 开播预缓冲：先攒 200ms 再写 I2S，抗 WS 数据到达抖动，避免播放中途断粮 */
+#define TTS_PRELOAD_MS        1200
 /* 空闲这么久没有任何互动（说话/播放/触摸）就息屏，触摸随时点亮 */
 #define SCREEN_SLEEP_MS       60000
 /* 熄屏后再过这么久（2 分钟）才开启自动 light sleep（GPIO 唤醒）：
@@ -89,6 +92,7 @@ static int64_t s_tap_ignore_until_ms = 0;     /* 这段时间内的 TAP 忽略�
 static bool s_ls_armed = false;
 static esp_pm_lock_handle_t s_ls_lock = NULL;
 static bool s_ls_gate_held = false;           /* 我们的 NO_LIGHT_SLEEP 锁当前是否持有（禁止浅睡） */
+static bool s_wifi_off = false;               /* 熄屏武装时 WiFi 硬件被关停（撤防时重新上电） */
 static int64_t s_scr_off_ms = 0;              /* 最近一次熄屏的时间 */
 static int64_t s_last_batt_poll_ms = 0;
 
@@ -316,7 +320,30 @@ static void action_try_trigger(void)
  * 真机唤醒源：CST9217 触摸 INT(GPIO11，低有效) 低电平 -> GPIO 唤醒；PWR/BOOT 键也作为
  * GPIO 唤醒源，避免 light sleep 中按键完全无反应。
  * 进睡前关掉 GPIO11 边沿中断（防止手指按住使 INT 持续低导致中断风暴），改由 RTC 电平唤醒；
- * 唤醒后恢复边沿中断，并清掉 GPIO 唤醒源、重新上 NO_LIGHT_SLEEP 锁。 */
+ * 唤醒后恢复边沿中断，并清掉 GPIO 唤醒源、重新上 NO_LIGHT_SLEEP 锁。
+ * USB/充电线是否插着用 AXP2101 VBUS 检测（battery_usb_connected）：
+ * usb_serial_jtag_is_connected() 靠 SOF 包判断，Mac 的 USB suspend/复位间隙会短暂停发
+ * SOF 造成误判"已断开"→ 插着线也放锁进浅睡 → USB PHY 掉线（2026-12-21 实测踩坑）。
+ * VBUS 5V 插着线就恒在；PMU 不可用时保守视为插着（宁可少睡不可掉 USB）。 */
+static bool usb_power_connected(void)
+{
+    /* 去抖：VBUS 读失败可能是 I2C 毛刺，连续 DEBOUNCE 次失败才认定拔线；
+     * 任一次读到 VBUS good 立即恢复"插着"判定。 */
+    static int s_vbus_fail_streak = 0;
+    static bool s_vbus_debounced = true; /* 初始假定插着（开机一般插着 USB 调试） */
+    if (battery_usb_connected()) {
+        s_vbus_fail_streak = 0;
+        s_vbus_debounced = true;
+        return true;
+    }
+    const battery_info_t *info = battery_get();
+    if (!(info && info->valid)) return true; /* PMU 完全没通：保守当插着 */
+    if (++s_vbus_fail_streak >= 3) {
+        s_vbus_debounced = false;
+    }
+    return s_vbus_debounced;
+}
+
 static void light_sleep_arm(void)
 {
     if (s_ls_armed) return;
@@ -325,7 +352,10 @@ static void light_sleep_arm(void)
         return;
     }
 
-    gpio_intr_disable(BSP_LCD_TOUCH_INT);
+    /* 触摸边沿中断保持使能（ISR 只投事件队列唤醒脉冲，见 on_touch_irq），
+     * 同时配 GPIO 电平唤醒源兜底浅睡中的唤醒。
+     * 旧方案 arm 时禁中断，导致 CPU 清醒窗口内（WiFi beacon 等）的轻点
+     * 无人接收、唤醒后要等主循环 1s 轮询窗口——"摸好几次才亮屏"的根因。 */
     esp_err_t e1 = gpio_wakeup_enable(BSP_LCD_TOUCH_INT, GPIO_INTR_LOW_LEVEL);
     esp_err_t e2 = gpio_wakeup_enable(GPIO_NUM_3, GPIO_INTR_HIGH_LEVEL); /* PWR 按下为高 */
     esp_err_t e3 = gpio_wakeup_enable(GPIO_NUM_0, GPIO_INTR_LOW_LEVEL);  /* BOOT 按下为低 */
@@ -343,13 +373,28 @@ static void light_sleep_arm(void)
         return;
     }
 
-    /* 唤醒源已就绪，释放 NO_LIGHT_SLEEP 锁允许自动浅睡（USB 串口连主机时暂不放，
-     * 因 S3 的 USB Serial/JTAG 在 light sleep 下会掉线且主机常不重新枚举）。 */
-    if (usb_serial_jtag_is_connected()) {
+    /* 省电：熄屏武装即停 WS，并直接关停 WiFi 硬件（radio 断电零唤醒）。
+     * 电池实测：仅 MAX_MODEM 时 WiFi 唤醒仍占浅睡唤醒 64%（11850/72min），
+     * 浅睡全被切成 ~185ms 碎片；关硬件后唤醒只剩 timer/触摸。
+     * 亮屏时 touch_activity → net 状态机重新 start+connect（2~5s）。 */
+    voice_stop_if_running();
+    if (wifi_mgr_is_up()) {
+        wifi_mgr_power_off();
+        s_wifi_off = true;
+    }
+
+    /* 唤醒源已就绪。USB/充电线插着时暂不放锁（浅睡会掉 USB 且主机不重枚举） */
+    if (usb_power_connected()) {
         s_ls_armed = true;
         s_ls_gate_held = true;
         sleep_diag_note_armed();
-        ESP_LOGI(TAG, "screen off %llds: light sleep prepared, deferred while USB serial connected",
+        /* 诊断：武装时 dump 当前 esp_timer 全表 + 浅睡统计快照，
+         * 不拔 USB 也能看到谁在产生高频 alarm 打碎浅睡窗口。 */
+        ESP_LOGI(TAG, "---- esp_timer dump (armed diagnostics) ----");
+        esp_timer_dump(stdout);
+        sleep_diag_snapshot();
+        ESP_LOGI(TAG, "---- end dump ----");
+        ESP_LOGI(TAG, "screen off %llds: light sleep prepared, deferred while USB connected",
                  (long long)(LIGHT_SLEEP_AFTER_OFF_MS / 1000));
         return;
     }
@@ -373,20 +418,41 @@ static void light_sleep_arm(void)
              (long long)(LIGHT_SLEEP_AFTER_OFF_MS / 1000));
 }
 
-/* 武装期间若 USB 串口断开（拔掉 USB，转为电池供电），释放锁让浅睡真正开始。
- * 反之在 main 循环里检测到 USB 重新连接时也无需处理（锁已释放、S3 重插会复位/重枚举）。 */
+/* 武装期间的 USB 状态巡检（主循环每轮调用）：
+ * - 锁还持着（USB 插着）且检测到拔线 → 放锁，浅睡真正开始；
+ * - 锁已放（电池浅睡中）且检测到插回 USB/充电线 → 立即撤防重新上锁，
+ *   USB Serial/JTAG 恢复正常工作（S3 浅睡中插入不会自动复位重枚举，
+ *   唤醒后主机也无法重枚举，必须趁浅睡间隔主动恢复）；
+ *   若正处浅睡中来不及，触摸/按键唤醒后的 light_sleep_disarm() 也会补上锁。 */
 static void light_sleep_gate_tick(void)
 {
-    if (!s_ls_armed || !s_ls_gate_held || !s_ls_lock) return;
-    if (usb_serial_jtag_is_connected()) return;
-    esp_err_t err = esp_pm_lock_release(s_ls_lock);
-    if (err == ESP_OK) {
-        s_ls_gate_held = false;
-        sleep_diag_note_gate_open();
-        key_input_set_slow_poll(true);
-        ESP_LOGI(TAG, "usb serial disconnected: light sleep now active");
-    } else {
-        ESP_LOGW(TAG, "release light sleep lock failed: %s", esp_err_to_name(err));
+    if (!s_ls_armed || !s_ls_lock) return;
+    bool usb_in = usb_power_connected();
+    if (s_ls_gate_held) {
+        if (!usb_in) {
+            esp_err_t err = esp_pm_lock_release(s_ls_lock);
+            if (err == ESP_OK) {
+                s_ls_gate_held = false;
+                sleep_diag_note_gate_open();
+                key_input_set_slow_poll(true);
+                ESP_LOGI(TAG, "usb disconnected: light sleep now active");
+            } else {
+                ESP_LOGW(TAG, "release light sleep lock failed: %s", esp_err_to_name(err));
+            }
+        }
+    } else if (usb_in) {
+        /* 浅睡中插回了线：S3 的 USJ 控制器在浅睡期间已掉电挂起，运行态无法恢复
+         * USB 枚举（2026-12-22 实测：插回线后主机端口不出现，触摸唤醒/拔插线均无效）。
+         * 唯一可靠恢复 = 芯片复位（软件复位保留 RTC 内存，USJ 随重启重新上电枚举）。
+         * 注意：此处不做放电统计 dump——此刻串口可能还是死的，dump 会打进黑洞且被
+         * 清零；重启后开机 battery_drain_log_boot_check() 会在活串口上补打。 */
+        esp_err_t err = esp_pm_lock_acquire(s_ls_lock);
+        if (err == ESP_OK) {
+            s_ls_gate_held = true;
+            ESP_LOGI(TAG, "usb reconnected while armed: restart to recover usb serial");
+            vTaskDelay(pdMS_TO_TICKS(500));
+            esp_restart();
+        }
     }
 }
 
@@ -407,12 +473,19 @@ static void light_sleep_disarm(void)
     gpio_wakeup_disable(GPIO_NUM_3);
     gpio_wakeup_disable(GPIO_NUM_0);
     (void)esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
-    /* gpio_wakeup_enable 内部把 GPIO11 中断类型改成了电平（并清了 clr-on-entry 位），
-     * 恢复触摸驱动原本的下降沿中断与中断使能。 */
+    /* gpio_wakeup_enable 把触摸 INT 中断类型改成了电平（并清了 clr-on-entry 位），
+     * 撤防后 LVGL 触摸驱动要靠下降沿中断收事件，必须恢复 NEGEDGE（中断保持使能）。 */
     gpio_set_intr_type(BSP_LCD_TOUCH_INT, GPIO_INTR_NEGEDGE);
     gpio_intr_enable(BSP_LCD_TOUCH_INT);
     s_ls_armed = false;
     key_input_set_slow_poll(false);
+    /* 熄屏武装期间 WiFi 被硬件关停：撤防即重新上电（回到 IDLE），
+     * 由 net_tick 状态机自动发起重连；WS 由 net_tick / touch_activity 拉起 */
+    if (s_wifi_off) {
+        wifi_mgr_power_on();
+        s_wifi_off = false;
+    }
+    wifi_mgr_set_ps(true);
     sleep_diag_note_disarmed();
     ESP_LOGI(TAG, "auto light sleep disarmed");
 }
@@ -548,6 +621,26 @@ static int play_tts(int32_t gain100)
     bool ended = false, error = false, disc = false;
     int64_t last_rx = now_ms();
     int gain = (gain100 > 50 && gain100 < 400) ? (int)gain100 : 100;
+    /* 开播前先攒一个 PLAY_CHUNK（200ms）再开始写 I2S：网络抖动时（WS 数据一阵一阵到）
+     * I2S DMA 里始终有余粮，避免播到一半等数据出现卡顿/断句。攒料超时兜底 1.2s。 */
+    int64_t preload_deadline = now_ms() + TTS_PRELOAD_MS;
+    while (pending < PLAY_CHUNK && !ended) {
+        int n = voice_client_pcm_read(buf + pending, (size_t)(PLAY_CHUNK - pending));
+        if (n > 0) {
+            pending += n;
+            last_rx = now_ms();
+            continue;
+        }
+        vc_event_t ev;
+        if (voice_client_wait_event(&ev, 10)) {
+            if (ev.type == VC_EV_TTS_END) ended = true;
+            else if (ev.type == VC_EV_ERROR) break;
+            else if (ev.type == VC_EV_DISCONNECTED) break;
+        }
+        if (now_ms() >= preload_deadline) break; /* 攒不满也开播（短回复场景） */
+    }
+    ended = false;
+    if (pending > 0) ESP_LOGI(TAG, "play preload %dms", pending / 32);
 
     for (;;) {
         while (pending < PLAY_CHUNK) {
@@ -891,6 +984,10 @@ static void idle_tick(void)
     /* 电池轮询：亮屏且未进 light sleep 时每 30s 刷新一次；light sleep 武装后交给唤醒时刷新 */
     if (!s_ls_armed) {
         battery_poll_and_update(false);
+    } else if (battery_usb_connected() == false) {
+        /* 武装睡眠期（USB 已拔）：趁主循环每 5s 醒来采一次电池电流，
+         * 累积放电统计；插回 USB 后自动 dump 统计并清零 */
+        battery_drain_log_sample();
     }
     if (!s_ready || app_ui_is_screen_off()) {
         blinking = false;
@@ -983,6 +1080,7 @@ static void app_task(void *arg)
     if (audio_io_init() != ESP_OK) ESP_LOGE(TAG, "audio init failed");
     if (recorder_init() != ESP_OK) ESP_LOGE(TAG, "recorder init failed");
     if (app_ui_init() != ESP_OK) ESP_LOGE(TAG, "ui init failed");
+    font_check_boot(); /* 诊断：开机校验字体数据完整性（源/ELF/运行时三方比对） */
     app_ui_set_text("连接中…");
     s_last_activity_ms = now_ms();
 
@@ -990,9 +1088,9 @@ static void app_task(void *arg)
     if (battery_init() != ESP_OK) {
         ESP_LOGW(TAG, "battery init failed, battery display disabled");
     } else {
+        battery_drain_log_boot_check(); /* 上次放电测试未收尾的统计先补打印 */
         battery_poll_and_update(true);
     }
-
     /* 电源键/BOOT 键双击进入重新配网（长按 PWR 是 PMIC 硬件关机，固件拦不住）。
      * 放在连网之前启动：没有 WiFi/连不上时也能双击重新配网，不会卡死。 */
     if (key_input_start(on_key_double_click) != ESP_OK) {
@@ -1029,9 +1127,13 @@ static void app_task(void *arg)
 
     for (;;) {
         vc_event_t ev;
-        /* 主循环轮询周期：熄屏武装浅睡期间放长到 100ms，减少对 tickless 浅睡的打断
-         * （唤醒后 arm 会被立即撤防，这里用 s_ls_armed 判断即可；未武装时仍 60ms） */
-        int wait_ms = s_ls_armed ? 100 : 60;
+        /* 主循环轮询周期分级（实测数据驱动）：
+         * - 亮屏未武装：60ms（UI 响应）
+         * - 熄屏武装浅睡：5000ms。触摸/按键唤醒走 ISR→事件队列立即打断等待
+         *   （on_touch_irq / key_task 双击），不依赖本轮询；GPIO 电平唤醒兜底
+         *   也在浅睡退出时立即生效。电池实测 1s 轮询是 timer 唤醒全部来源
+         *   （8760 次/2.77h），拉长到 5s 后 timer 唤醒降为 1/5，浅睡保持电流占比进一步下降。 */
+        int wait_ms = s_ls_armed ? 5000 : 60;
         if (voice_client_wait_event(&ev, wait_ms)) {
             handle_event_idle(&ev);
         }

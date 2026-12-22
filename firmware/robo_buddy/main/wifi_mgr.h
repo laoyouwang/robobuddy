@@ -35,6 +35,13 @@ void wifi_mgr_disconnect(void);
 // 动态开关 WiFi modem sleep：enable=true -> WIFI_PS_MIN_MODEM，false -> WIFI_PS_NONE。
 void wifi_mgr_set_ps(bool enable);
 
+// WiFi 省电等级：normal=MIN_MODEM（待机/亮屏），deep=MAX_MODEM（熄屏浅睡，收包间隔拉长到多 beacon）。
+void wifi_mgr_set_ps_level(int level); // 0=normal, 1=deep
+
+// WiFi 硬件级开关（熄屏深睡省电）：off 后 radio 断电零唤醒；on 后回到 IDLE 需重新连接。
+esp_err_t wifi_mgr_power_off(void);
+esp_err_t wifi_mgr_power_on(void);
+
 // ---- 非阻塞连接状态（供主循环状态机轮询） ----
 typedef enum {
     WIFI_STA_IDLE = 0,        // 尚未连接/已主动断开

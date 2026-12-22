@@ -4,6 +4,9 @@
 #include <stdint.h>
 #include "esp_err.h"
 
+/* 部署注意：voice_client.c 里 VC_WS_URI 为内网 ws:// 硬编码且未带 ?token=，
+ * 网关开启 GW_TOKEN 后设备将握手失败。公网部署时需改为 wss + token
+ * （服务端需求文档 v1.0 第 10.2 节：公网前必须 wss）。 */
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -51,6 +54,10 @@ void voice_client_post_reprov(void);
 
 /* 供 UI 回调调用：投递一次触摸按下事件（非阻塞，可在 LVGL 线程里调用） */
 void voice_client_post_touch(void);
+
+/* 触摸 ISR 上下文专用：投递唤醒脉冲让堵在 wait_event 的主循环立即醒来
+ * （熄屏浅睡武装期主循环 1s 一轮，轻点靠轮询会整段丢失） */
+void voice_client_post_touch_isr(void);
 
 /* 停止并销毁 WS 客户端（进入配网前调用），之后可再次 voice_client_start() */
 void voice_client_stop(void);

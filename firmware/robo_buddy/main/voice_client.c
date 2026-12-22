@@ -18,7 +18,9 @@ static const char *TAG = "VC";
 #define VC_WS_TASK_PRIO    5
 #define VC_PCM_RING_BYTES  (256 * 1024) /* 8s @ 16kHz/16bit/mono，放 PSRAM */
 #define VC_EVQ_LEN         12
-#define VC_TEXT_MAX        1024
+/* 长回复 JSON 上限：网关 MAX_TOKENS=500，中文 500 token 可产出 ~2KB UTF-8，
+ * 加 JSON 包装会超 1024；截断后 JSON 解析失败整条回复被丢弃（审查发现，2026-12-22）。 */
+#define VC_TEXT_MAX        4096
 
 static esp_websocket_client_handle_t s_ws = NULL;
 /* 事件队列与 WS 客户端解耦：由 voice_client_init() 一次性创建并常驻。
@@ -265,6 +267,22 @@ void voice_client_post_reprov(void)
 void voice_client_post_touch(void)
 {
     push_event(VC_EV_TOUCH, NULL, 0);
+}
+
+/* 触摸 ISR 上下文专用的唤醒脉冲：让堵在 voice_client_wait_event() 里的主循环
+ * 立即返回（熄屏浅睡武装期主循环 1s 才轮询一次 INT 电平，轻点几十 ms 就松手，
+ * 靠轮询会整段丢失——实测"摸好几次才亮屏"的根因）。
+ * ISR 安全：xQueueSendFromISR + 端口级 yield。 */
+void voice_client_post_touch_isr(void)
+{
+    if (!s_evq) return;
+    vc_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = (uint8_t)VC_EV_TOUCH;
+    BaseType_t woken = pdFALSE;
+    if (xQueueSendFromISR(s_evq, &ev, &woken) == pdTRUE && woken == pdTRUE) {
+        portYIELD_FROM_ISR();
+    }
 }
 
 bool voice_client_wait_event(vc_event_t *ev, int timeout_ms)

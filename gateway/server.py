@@ -52,6 +52,7 @@ def env(k: str, d: str = "") -> str:
 HOST = env("GW_HOST", "0.0.0.0")
 PORT = int(env("GW_PORT", "8787"))
 TOKEN = env("GW_TOKEN", "")           # optional shared token, checked on ws handshake
+MAX_PCM_BYTES = int(env("GW_MAX_PCM_BYTES", str(2 * 1024 * 1024)))  # per-turn audio cap (device: 8s=256KB)
 
 ARK_BASE = env("ARK_BASE_URL", "https://ark.cn-beijing.volces.com/api/plan/v3")
 ARK_KEY = env("ARK_API_KEY", "")
@@ -400,6 +401,10 @@ async def ws_handler(conn):
     try:
         async for msg in conn:
             if isinstance(msg, bytes):
+                if len(buf) + len(msg) > MAX_PCM_BYTES:
+                    log.warning("pcm buffer over %d bytes, drop and wait for stop", MAX_PCM_BYTES)
+                    buf.clear()
+                    continue
                 buf.extend(msg)
                 continue
             try:
