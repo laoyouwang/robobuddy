@@ -11,6 +11,7 @@
 #include "esp_heap_caps.h"
 #include "esp_pm.h"
 #include "esp_sleep.h"
+#include "nvs_flash.h"
 #include "driver/gpio.h"
 #include "driver/usb_serial_jtag.h"
 #include "bsp/esp-bsp.h"
@@ -1153,6 +1154,16 @@ static void app_task(void *arg)
 
 void app_main(void)
 {
+    /* NVS 必须最先初始化：battery_drain_log_boot_check 的兜底存档
+     * （namespace "batt"）在 app_task 早期就要读写，此前 NVS 只在
+     * wifi_mgr_init 里初始化（太晚），插线重启后的存档曾静默写失败，
+     * 开机历史摘要也因此读不出来（2026-12-22 T5 数据丢失复盘）。
+     * wifi_mgr_init 里的 nvs_flash_init 是幂等的，重复调用无副作用。 */
+    esp_err_t nvs_err = nvs_flash_init();
+    if (nvs_err == ESP_ERR_NVS_NO_FREE_PAGES || nvs_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ESP_ERROR_CHECK(nvs_flash_init());
+    }
     /* 浅睡诊断：放在最前，开机第一时间打印上次会话的浅睡统计 */
     sleep_diag_init();
     /* 动态调频（DFS）：最高 240MHz，无锁空闲时降到 80MHz。

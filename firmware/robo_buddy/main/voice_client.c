@@ -29,8 +29,10 @@ static QueueHandle_t s_evq = NULL;
 static RingbufHandle_t s_pcm_rb = NULL;
 static volatile uint32_t s_pcm_drops = 0;
 
-/* 以下仅在 WS 任务回调（持锁）里使用 */
-static char s_txt[VC_TEXT_MAX];
+/* 以下仅在 WS 任务回调（持锁）里使用
+ * s_txt 放 PSRAM（init 时动态分配）：4096B 静态数组曾把内部 RAM 最大的连续块
+ * 压到 8KB 以下，导致 WS 任务栈（8KB+TCB）分配失败、WS 永远连不上（2026-12-22）。 */
+static char *s_txt = NULL;
 static int s_txt_len = 0;
 
 static void push_event(vc_ev_type_t type, const char *text, int32_t i1)
@@ -144,6 +146,13 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
 /* 一次性初始化事件队列（幂等）：放在开机最前面调用，保证没有网络时 UI 触摸/长按事件也不丢 */
 esp_err_t voice_client_init(void)
 {
+    if (!s_txt) {
+        s_txt = heap_caps_malloc(VC_TEXT_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_txt) {
+            ESP_LOGE(TAG, "s_txt alloc failed");
+            return ESP_ERR_NO_MEM;
+        }
+    }
     if (s_evq) return ESP_OK;
     s_evq = xQueueCreate(VC_EVQ_LEN, sizeof(vc_event_t));
     if (!s_evq) {
@@ -197,6 +206,10 @@ esp_err_t voice_client_start(void)
         return ESP_FAIL;
     }
     esp_websocket_register_events(s_ws, WEBSOCKET_EVENT_ANY, ws_event_handler, NULL);
+    ESP_LOGI(TAG, "ws start: int_largest=%u int_free=%u psram_free=%u",
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     if (esp_websocket_client_start(s_ws) != ESP_OK) {
         ESP_LOGE(TAG, "ws start failed");
         esp_websocket_client_destroy(s_ws);
