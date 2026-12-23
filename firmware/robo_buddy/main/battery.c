@@ -21,8 +21,11 @@ static const char *TAG = "BATT";
 #define AXP2101_REG_BAT_VL    0x35
 #define AXP2101_REG_VBUS_VH   0x38
 #define AXP2101_REG_VBUS_VL   0x39
-#define AXP2101_REG_BAT_IH    0x7A   /* 电池电流高 8 位（12 位有符号，0.5mA/LSB） */
-#define AXP2101_REG_BAT_IL    0x7B
+/* 注意：AXP2101 没有用户可读的电池电流 ADC 寄存器（ADC 数据仅 0x34~0x3D：
+ * 电池电压/TS/VBUS/VSYS/芯片温度；电流由 E-Gauge 内部使用，不外露）。
+ * 0x7A/0x7B 是 AXP192 的电池电流地址，套到 AXP2101 上读出来恒为 0
+ * （T6 实测 739 个样本全 0，2026-12-23 复盘确认）。battery_read_current_ma
+ * 因此永远返回 false，电流口径不可用，功耗分析只能用 %/h + 浅睡统计。 */
 #define AXP2101_REG_BAT_PCT   0xA4
 #define AXP2101_CHIP_ID       0x4A
 
@@ -52,9 +55,10 @@ static esp_err_t axp_read_u8(uint8_t reg, uint8_t *val)
 }
 
 /* ================= 放电功耗记录器 =================
- * 武装睡眠期间主循环每 ~5s 醒来一次，趁机采一次电池电流。
- * 累积统计平均电流/最小最大/采样数，插回 USB 或复位后 dump 出来，
- * 用于回答"熄屏待机 1 小时掉 X% 对应的真实电流是多少"。
+ * 武装睡眠期间主循环每 ~5s 醒来一次，趁机采一次电池电压/百分比。
+ * 累积统计采样数/时长/起止百分比，插回 USB 或复位后 dump 出来。
+ * 注意：AXP2101 无用户可读电流寄存器（见上方 REG 定义处注释），
+ * 因此只有 %/h 口径；真实电流需外部电流计/功率计。
  * 不写任何 AXP2101 配置寄存器，纯读。RTC 内存跨软件复位保留。 */
 
 #define DRAIN_MAGIC 0x4244524Eu  /* "BDRN" */
@@ -62,9 +66,6 @@ static esp_err_t axp_read_u8(uint8_t reg, uint8_t *val)
 typedef struct {
     uint32_t magic;          /* 有效性标记 */
     uint32_t samples;        /* 采样次数 */
-    uint64_t sum_ma;         /* 电流和（mA，有符号，方向以实测为准） */
-    int32_t  min_ma;         /* 最小电流 */
-    int32_t  max_ma;         /* 最大电流 */
     int64_t  first_rtc_us;   /* 首次采样 RTC 时刻 */
     int64_t  last_rtc_us;    /* 最近采样 RTC 时刻 */
     int      first_pct;      /* 首次采样百分比 */
@@ -86,12 +87,9 @@ static void drain_log_ensure(void)
 static void drain_log_dump_and_clear(void)
 {
     int64_t dur_s = (s_drain.last_rtc_us - s_drain.first_rtc_us) / 1000000LL;
-    int avg_ma = s_drain.samples ? (int)(s_drain.sum_ma / (int64_t)s_drain.samples) : 0;
     ESP_LOGI(TAG, "==== DRAIN SESSION ====");
     ESP_LOGI(TAG, "samples=%" PRIu32 " dur=%llds (%.1fmin)",
              s_drain.samples, (long long)dur_s, dur_s / 60.0);
-    ESP_LOGI(TAG, "current: avg=%dmA min=%dmA max=%dmA (sign: board-specific, compare with vbus state)",
-             avg_ma, (int)s_drain.min_ma, (int)s_drain.max_ma);
     ESP_LOGI(TAG, "percent: %d%% -> %d%% (delta %d%% in %.1fh => %.1f%%/h)",
              s_drain.first_pct, s_drain.last_pct,
              s_drain.last_pct - s_drain.first_pct,
@@ -103,8 +101,8 @@ static void drain_log_dump_and_clear(void)
     if (nvs_open("batt", NVS_READWRITE, &h) == ESP_OK) {
         char summary[96];
         snprintf(summary, sizeof(summary),
-                 "s=%" PRIu32 " d=%llds avg=%dmA %d->%d%%",
-                 s_drain.samples, (long long)dur_s, avg_ma,
+                 "s=%" PRIu32 " d=%llds %d->%d%%",
+                 s_drain.samples, (long long)dur_s,
                  s_drain.first_pct, s_drain.last_pct);
         nvs_set_str(h, "last_drain", summary);
         nvs_commit(h);
@@ -133,8 +131,7 @@ void battery_drain_log_sample(void)
     int16_t ma = 0;
     uint8_t h = 0, l = 0, pct = 0;
     if (axp_read_u8(AXP2101_REG_BAT_VH, &h) != ESP_OK ||
-        axp_read_u8(AXP2101_REG_BAT_VL, &l) != ESP_OK ||
-        !battery_read_current_ma(&ma)) {
+        axp_read_u8(AXP2101_REG_BAT_VL, &l) != ESP_OK) {
         return;
     }
     uint16_t mv = (uint16_t)(((h & 0x1F) << 8) | l);
@@ -143,17 +140,12 @@ void battery_drain_log_sample(void)
     if (s_drain.samples == 0) {
         s_drain.first_rtc_us = (int64_t)esp_rtc_get_time_us();
         s_drain.first_pct = have_pct ? (int)pct : -1;
-        s_drain.min_ma = ma;
-        s_drain.max_ma = ma;
-        ESP_LOGI(TAG, "drain log: start sampling (pct=%d mv=%u ma=%d)",
-                 s_drain.first_pct, mv, ma);
+        ESP_LOGI(TAG, "drain log: start sampling (pct=%d mv=%u)",
+                 s_drain.first_pct, mv);
     } else {
-        if (ma < s_drain.min_ma) s_drain.min_ma = ma;
-        if (ma > s_drain.max_ma) s_drain.max_ma = ma;
         if (have_pct) s_drain.last_pct = (int)pct;
     }
     s_drain.samples++;
-    s_drain.sum_ma += ma;
     s_drain.last_rtc_us = (int64_t)esp_rtc_get_time_us();
 }
 
@@ -192,17 +184,11 @@ const char *battery_chg_status_name(uint8_t status)
 
 bool battery_read_current_ma(int16_t *out_ma)
 {
-    if (!s_dev || !out_ma) return false;
-    uint8_t h = 0, l = 0;
-    if (axp_read_u8(AXP2101_REG_BAT_IH, &h) != ESP_OK ||
-        axp_read_u8(AXP2101_REG_BAT_IL, &l) != ESP_OK) {
-        return false;
-    }
-    /* 12 位有符号：[3:0]=高 4 位（含符号扩展），[7:0]=低 8 位 */
-    int16_t raw = (int16_t)(((h & 0x0F) << 8) | l);
-    if (raw & 0x0800) raw |= 0xF000;   /* 符号扩展到 16 位 */
-    *out_ma = (int16_t)(raw / 2);      /* 0.5mA/LSB -> mA */
-    return true;
+    /* AXP2101 不提供电池电流 ADC 数据寄存器（0x7A/0x7B 是 AXP192 的地址，
+     * 在 AXP2101 上属于保留区，读取恒 0——T6 实测确认）。保留接口返回 false，
+     * 调用方（battery_poll/drain logger）按失败处理。 */
+    (void)out_ma;
+    return false;
 }
 
 bool battery_poll(battery_info_t *out)
