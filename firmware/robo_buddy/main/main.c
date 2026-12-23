@@ -26,6 +26,7 @@
 #include "key_input.h"
 #include "battery.h"
 #include "sleep_diag.h"
+#include "lwip_timer_suppress.h"
 #include "font_check.h"
 
 static const char *TAG = "APP";
@@ -384,6 +385,12 @@ static void light_sleep_arm(void)
         s_wifi_off = true;
     }
 
+    /* WiFi 已关停：摘掉 lwIP 全局循环定时器（etharp/dhcp_coarse/nd6 等 1s 周期）。
+     * 这些定时器挂在 tcpip 线程超时链表上，esp_wifi_stop 拦不住——不摘的话
+     * tcpip 线程每秒醒一次，tickless 浅睡窗口被切碎（T6 实测 0.8s/次、9.3%/h）。
+     * USB 插着的 deferred 分支同样生效：之后 gate_tick 拔线放锁时定时器须已摘除。 */
+    lwip_timer_suppress(true);
+
     /* 唤醒源已就绪。USB/充电线插着时暂不放锁（浅睡会掉 USB 且主机不重枚举） */
     if (usb_power_connected()) {
         s_ls_armed = true;
@@ -487,6 +494,9 @@ static void light_sleep_disarm(void)
         s_wifi_off = false;
     }
     wifi_mgr_set_ps(true);
+    /* 撤防即恢复网络活动：把摘掉的 lwIP 循环定时器原样挂回（DHCP/ARP/ND 重新驱动）。
+     * 放在 wifi_mgr_power_on 之后——WiFi 重启会重建 netif/DHCP 事务，依赖这些定时器。 */
+    lwip_timer_suppress(false);
     sleep_diag_note_disarmed();
     ESP_LOGI(TAG, "auto light sleep disarmed");
 }

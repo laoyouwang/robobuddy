@@ -65,3 +65,11 @@ CONFIG_LV_DEMO_MUSIC_AUTO_PLAY=y
 CONFIG_IDF_EXPERIMENTAL_FEATURES=y
 
 
+
+# 浅睡碎片治理（2026-12-23 T6 复盘）：lwIP 全局循环定时器是武装期浅睡
+# 的 1s 周期唤醒源，esp_wifi_stop 拦不住它们（tcpip 线程常驻）。
+# - dhcp_coarse 1s→10s（Kconfig 明说更高值省电，本项目 DHCP 只在连接时用）
+# - IPv6 关闭（纯 IPv4 内网，nd6_tmr 1s 唤醒不值得付）
+# etharp_tmr(1s) 无 Kconfig 入口，若仍有残余唤醒走代码层抑制。
+CONFIG_LWIP_DHCP_COARSE_TIMER_SECS=10
+# CONFIG_LWIP_IPV6 is not set

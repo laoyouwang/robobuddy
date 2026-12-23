@@ -128,7 +128,6 @@ void battery_drain_log_sample(void)
         return;
     }
 
-    int16_t ma = 0;
     uint8_t h = 0, l = 0, pct = 0;
     if (axp_read_u8(AXP2101_REG_BAT_VH, &h) != ESP_OK ||
         axp_read_u8(AXP2101_REG_BAT_VL, &l) != ESP_OK) {

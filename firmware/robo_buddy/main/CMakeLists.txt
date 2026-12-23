@@ -10,6 +10,7 @@ idf_component_register(
         "key_input.c"
         "battery.c"
         "sleep_diag.c"
+        "lwip_timer_suppress.c"
         "font_check.c"
         "ui_font_18.c"
         "ui_font_22.c"
