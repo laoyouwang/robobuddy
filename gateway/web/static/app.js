@@ -26,6 +26,20 @@
     pollTimer: null,
     ttlTimer: null,
     pairTimer: null,
+    // P4 custom avatar state (doc/07 §7)
+    asset: {
+      quota: null,     // GET /quota
+      latest: null,    // GET /device/{did} -> asset (latest version)
+      mode: "upload",  // upload | regen
+      formOpen: false,
+      assetType: "",
+      tag: "",
+      file: null,
+      consent: false,
+      submitting: false,
+      formErr: "",
+      pollTimer: null,
+    },
   };
 
   const esc = (s) => String(s == null ? "" : s)
@@ -45,7 +59,9 @@
 
   async function api(path, opts = {}) {
     const init = { method: opts.method || "GET", credentials: "same-origin", headers: {} };
-    if (opts.body !== undefined) {
+    if (opts.form instanceof FormData) {
+      init.body = opts.form;            // browser sets multipart boundary
+    } else if (opts.body !== undefined) {
       init.headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(opts.body);
     }
@@ -73,6 +89,7 @@
     clearInterval(S.pollTimer); S.pollTimer = null;
     clearInterval(S.ttlTimer); S.ttlTimer = null;
     clearInterval(S.pairTimer); S.pairTimer = null;
+    stopAssetPoll();
   }
 
   /* ------------------------------------------------------------- views */
@@ -100,7 +117,9 @@
   }
 
   function avatarImg(profile, fallback) {
-    const url = (profile && profile._avatar) || fallback || "/static/default-avatar.svg";
+    const url = (profile && (profile._avatar || profile.avatar_preview_url))
+      || (S.session && S.session.avatar_preview_url)
+      || fallback || "/static/default-avatar.svg";
     return `<img src="${esc(url)}" alt="形象" onerror="this.onerror=null;this.src='/static/default-avatar.svg'">`;
   }
 
@@ -146,6 +165,7 @@
       data: {
         owner_nickname: "", owner_gender: "undisclosed", audience: "adult",
         voice: "", avatar_name: "小泰迪", persona: "温柔治愈", catchphrase: "",
+        asset_file: null, asset_type: "", asset_tag: "", asset_consent: false,
       },
     };
   }
@@ -210,7 +230,11 @@
         </div>
         <div class="field">
           <label>形象图片（可选）</label>
-          <div class="notice">暂时先用默认形象。上传自己的照片制作形象，近期开放。</div>
+          <div class="asset-pick">
+            <label class="file-btn">选择图片<input type="file" id="w_asset_file" accept="image/jpeg,image/png,image/heic,image/heif" hidden></label>
+            <span class="sub" style="font-size:13px">${d.asset_file ? esc(d.asset_file.name) : "暂不上传就先用默认形象"}</span>
+          </div>
+          <div class="hint">支持 JPG / PNG / HEIC，不超过 10MB；保存后可在设备主页继续生成</div>
         </div>`;
     } else if (w.step === 3) {
       body = `
@@ -224,6 +248,7 @@
           <div class="kv"><span class="k">形象名</span><span class="v">${esc(d.avatar_name)}</span></div>
           <div class="kv"><span class="k">性格</span><span class="v">${esc(d.persona)}</span></div>
           <div class="kv"><span class="k">口头禅</span><span class="v">${esc(d.catchphrase || "—")}</span></div>
+          <div class="kv"><span class="k">形象图片</span><span class="v">${d.asset_file ? esc(d.asset_file.name) : "先用默认形象"}</span></div>
         </div>`;
     }
     const isLast = w.step === steps - 1;
@@ -280,14 +305,32 @@
     const d = wizardData();
     if (!d.owner_nickname) { S.wizard.step = 0; renderWizard(); showToast("请填写怎么称呼你"); return; }
     if (!d.avatar_name) { S.wizard.step = 2; renderWizard(); showToast("请给形象起个名字"); return; }
+    const picked = { file: d.asset_file, type: d.asset_type, tag: d.asset_tag };
     try {
-      const r = await api(`/api/device/${encodeURIComponent(S.did)}/profile`, { method: "PUT", body: d });
+      const body = {
+        owner_nickname: d.owner_nickname, owner_gender: d.owner_gender,
+        audience: d.audience, voice: d.voice, avatar_name: d.avatar_name,
+        persona: d.persona, catchphrase: d.catchphrase,
+      };
+      const r = await api(`/api/device/${encodeURIComponent(S.did)}/profile`, { method: "PUT", body });
       showToast("已保存，正在下发到设备");
       if (S.session) {
         S.session.setup_done = true;
         S.session.profile = Object.assign({}, S.session.profile || {}, r);
       }
       S.wizard = null;
+      if (picked.file) {
+        // 进主页后展开形象表单，用户勾选同意书再提交生成
+        S.asset.formOpen = true;
+        S.asset.mode = "upload";
+        S.asset.assetType = picked.type || "pet";
+        S.asset.file = picked.file;
+        S.asset.tag = picked.tag || "";
+        S.asset.consent = false;
+        S.asset.formErr = "";
+        go("/", true);
+        return;
+      }
       go("/", true);
     } catch (e) {
       if (e.status !== 401) showToast(e.message);
@@ -329,6 +372,8 @@
 
       ${hint ? `<div class="notice warn"><div class="t">提示</div>${esc(hint)}</div>` : ""}
 
+      ${renderAssetCard()}
+
       <div class="card flat" id="sec-edit"></div>
 
       <div class="card">
@@ -349,6 +394,12 @@
     S.editing = false;
     S.pollTimer = setInterval(pollState, 5000);
     S.ttlTimer = setInterval(refreshSession, 30000);
+    // P4 asset card: fetch latest asset + quota, then resume polling if generating
+    loadAssetState().then(() => {
+      if (location.pathname !== "/") return;
+      rerenderAsset();
+      if (S.asset.polling) startAssetPoll();
+    });
   }
 
   function renderEditSection() {
@@ -439,6 +490,18 @@
     }
   }
 
+  async function syncAfterAssetChange() {
+    // after confirm/default the profile's asset_ver changes -> re-render the
+    // whole home (avatar in hero + asset card) and refresh quota/latest asset
+    try {
+      const s = await api("/api/session", { noAuthRedirect: true });
+      if (s && (!S.session || S.session.device_id === s.device_id)) S.session = s;
+    } catch (e) { /* keep old */ }
+    await loadAssetState();
+    if (location.pathname === "/") renderHome();
+    else rerenderAsset();
+  }
+
   async function doShowQr() {
     try {
       const r = await api(`/api/device/${encodeURIComponent(S.did)}/show_qr`, { method: "POST" });
@@ -480,6 +543,286 @@
     } catch (e) {
       if (e.status !== 401) showToast(e.message);
     }
+  }
+
+  /* ------------------------------------------------------------- asset (P4) */
+  function assetTypeLabel(t) {
+    const hit = ASSET_TYPES.find(([k]) => k === t);
+    return hit ? hit[1] : "形象";
+  }
+
+  function resetAssetForm() {
+    const a = S.asset;
+    if (a.file && a.file._previewUrl) { try { URL.revokeObjectURL(a.file._previewUrl); } catch (e) { /* */ } }
+    a.formOpen = false; a.mode = "upload"; a.assetType = ""; a.tag = "";
+    a.file = null; a.consent = false; a.formErr = ""; a.submitting = false;
+  }
+
+  function stopAssetPoll() {
+    if (S.asset.pollTimer) {
+      clearTimeout(S.asset.pollTimer);
+      S.asset.pollTimer = null;
+    }
+  }
+
+  function renderAssetCard() {
+    if (!S.session) return "";
+    const a = S.asset;
+    const prof = S.session.profile || {};
+    const latest = a.latest;
+    const isDefault = !(prof.asset_ver > 0);
+    const q = a.quota;
+    const state = latest && latest.state;
+    const polling = state && state !== "ready" && state !== "failed";
+    const pending = latest && latest.is_current === false && state === "ready";
+    const failed = latest && state === "failed";
+    const deliveryFailed = latest && latest.delivery_failed;
+
+    const typeChips = (sel) => ASSET_TYPES.map(([id, label]) =>
+      `<button class="chip ${sel === id ? "on" : ""}" data-act="asset-type" data-v="${id}">${label}</button>`).join("");
+    const tagList = (q && q.style_tags) || [];
+    const tagChips = (sel) => [
+      `<button class="chip ${!sel ? "on" : ""}" data-act="asset-tag" data-v="">不指定</button>`,
+      ...tagList.map((t) =>
+        `<button class="chip ${sel === t ? "on" : ""}" data-act="asset-tag" data-v="${esc(t)}">${esc(t)}</button>`),
+    ].join("");
+
+    let body = "";
+    if (polling) {
+      const phrase = state === "uploaded" || state === "reviewing"
+        ? "正在审核图片…"
+        : "正在生成形象，请稍候…";
+      body = `<div class="notice"><div class="t">${phrase}</div>大约需要 1~2 分钟，可以先做别的，完成后会回到这里。</div>`;
+    } else if (state === "failed") {
+      body = `<div class="notice err"><div class="t">形象生成失败</div>${esc(latest.err || "图片生成没有成功")}，请重新试一次（不会占用次数）。</div>`;
+    } else if (latest && latest.state === "ready" && latest.is_current) {
+      body = `<div class="kv"><span class="k">当前形象</span><span class="v">${esc(assetTypeLabel(latest.asset_type))} · 第 ${latest.asset_ver} 版</span></div>`;
+    } else if (latest && latest.state === "ready" && !latest.is_current) {
+      body = `<div class="notice"><div class="t">新形象已生成</div>确认使用后，设备会换上新的形象。</div>`;
+    } else {
+      body = `<p class="sub" style="margin:0 0 4px">当前在使用默认形象。上传一张照片或卡通图，就能为它换上专属形象。</p>`;
+    }
+
+    // 预览区
+    const pic = a.formOpen && a.mode === "upload" && a.file && a.file._previewUrl
+      ? `<img src="${esc(a.file._previewUrl)}" alt="预览" onerror="this.onerror=null;this.src='/static/default-avatar.svg'">`
+      : (a.polling ? `<div class="loading-pic"><span>生成中…</span></div>`
+        : `<img src="${esc(pickPreviewUrl(latest, prof))}" alt="形象" onerror="this.onerror=null;this.src='/static/default-avatar.svg'">`);
+
+    // 正式形象区的操作按钮
+    let actions = "";
+    if (!a.formOpen && !polling) {
+      if (latest && latest.state === "ready" && !latest.is_current) {
+        const left = isDefault
+          ? `<button class="btn sm ghost" style="flex:1" data-act="asset-upload-open">重新上传</button>`
+          : `<button class="btn sm ghost" style="flex:1" data-act="asset-default">用回默认</button>`;
+        actions += `<div class="btn-row" style="margin-top:10px">
+          ${left}
+          <button class="btn sm primary" style="flex:1" data-act="asset-confirm" data-v="${latest.asset_ver}">使用这个形象</button>
+        </div>`;
+      } else if (latest && latest.state === "ready" && latest.is_current) {
+        actions += `<div class="btn-row" style="margin-top:10px">
+          <button class="btn sm" style="flex:1" data-act="asset-regen-open" data-v="${latest.asset_ver}">重新生成</button>
+          <button class="btn sm ghost" style="flex:1" data-act="asset-default">用回默认</button>
+        </div>`;
+      } else if (latest && latest.state === "failed") {
+        actions += `<div class="btn-row" style="margin-top:10px">
+          <button class="btn sm" style="flex:1" data-act="asset-regen-open" data-v="${latest.asset_ver}">再试一次</button>
+        </div>`;
+      } else if (!latest) {
+        actions += `<div class="btn-row" style="margin-top:10px">
+          <button class="btn sm primary" style="flex:1" data-act="asset-upload-open">上传图片，制作专属形象</button>
+        </div>`;
+      }
+    }
+    // 上传/重生成表单
+    let form = "";
+    if (a.formOpen) {
+      const isRegen = a.mode === "regen";
+      const submitLabel = isRegen ? "重新生成（占用 1 次）" : "生成形象（占用 1 次）";
+      const tags = tagList.length
+        ? `<div class="field"><label>风格（可选，只能选 1 个）</label><div class="chips">${tagChips(a.tag)}</div></div>`
+        : "";
+      form = `<div class="asset-form">
+        ${isRegen ? `<div class="notice"><div class="t">重新生成</div>会用同一张原图重新生成，或换一种素材类型 / 风格。</div>` : ""}
+        ${!isRegen ? `<div class="field"><label>选择图片 <b>*</b></label>
+          <div class="asset-pick">
+            <label class="file-btn">从相册选择<input type="file" id="asset-file" accept="image/jpeg,image/png,image/heic,image/heif" hidden></label>
+            <span class="sub" style="font-size:13px">${a.file ? esc(a.file.name) : "支持 JPG / PNG / HEIC，不超过 10MB"}</span>
+          </div></div>` : ""}
+        <div class="field"><label>素材类型 <b>*</b></label>
+          <div class="chips">${typeChips(a.assetType)}</div>
+          <div class="hint">宠物 / 真人 会生成卡通形象；卡通形象直接采用</div>
+        </div>
+        ${tags}
+        ${!isRegen ? `<label class="check"><input type="checkbox" id="asset-consent" ${a.consent ? "checked" : ""}>
+          <span>我已阅读并同意《形象生成同意书》，确认拥有上传素材的权利（真人照片需为本人或已获授权），侵权责任自负。</span></label>` : ""}
+        ${a.formErr ? `<div class="notice err" style="margin-top:10px">${esc(a.formErr)}</div>` : ""}
+        <div class="btn-row">
+          <button class="btn ghost" data-act="asset-cancel">取消</button>
+          <button class="btn primary" data-act="asset-submit" ${a.submitting ? "disabled" : ""}>${a.submitting ? "提交中…" : submitLabel}</button>
+        </div>
+      </div>`;
+    }
+    // 底部入口：当前在用自定义形象时，允许再上传一张新图
+    let entry = "";
+    if (!a.formOpen && !polling && latest && latest.state === "ready"
+        && latest.is_current && prof.asset_ver > 0) {
+      entry = `<div class="asset-switch">
+        <span class="sub" style="font-size:13px">想换一张新图？</span>
+        <button class="btn sm primary" data-act="asset-upload-open">上传新图片</button>
+      </div>`;
+    }
+
+    return `<div class="card" id="sec-asset">
+      <div class="asset-box">
+        <div class="asset-pic">${pic}</div>
+        <div class="asset-meta">
+          <h2 style="margin:0 0 4px">专属形象</h2>
+          ${body}
+          ${deliveryFailed ? `<div class="notice err" style="margin:6px 0 0">形象下发失败：设备没有成功接收新形象，请确认设备在线后重试。</div>` : ""}
+          ${q ? `<div class="sub" style="font-size:12px;margin-top:6px">今日还可生成 ${q.today_left} 次 · 本月还可生成 ${q.month_left} 次${q.today_left === 0 || q.month_left === 0 ? " · " + esc(q.limit_text) : ""}</div>` : ""}
+        </div>
+      </div>
+      ${actions}
+      ${form}
+      ${entry}
+    </div>`;
+  }
+
+  function pickPreviewUrl(latest, prof) {
+    // newest version's preview when it is ready (even before confirm),
+    // otherwise the profile's current avatar (confirmed asset or default svg)
+    if (latest && latest.state === "ready" && latest.preview_url) return latest.preview_url;
+    if (S.session && S.session.avatar_preview_url) return S.session.avatar_preview_url;
+    return "/static/default-avatar.svg";
+  }
+
+  async function loadAssetState() {
+    if (!S.did) return;
+    const a = S.asset;
+    const did = encodeURIComponent(S.did);
+    try {
+      const [d, q] = await Promise.all([
+        api(`/api/device/${did}`, { noAuthRedirect: true }),
+        api(`/api/device/${did}/quota`, { noAuthRedirect: true }),
+      ]);
+      if (S.session) {
+        S.session.device = Object.assign({}, S.session.device, {
+          online: d.online, bat: d.bat, vbus: d.vbus, cfg_ver: d.cfg_ver,
+        });
+        if (d.avatar_preview_url) S.session.avatar_preview_url = d.avatar_preview_url;
+        if (d.profile) S.session.profile = Object.assign({}, S.session.profile, d.profile);
+      }
+      a.quota = q;
+      a.latest = d.asset || null;
+      a.polling = !!(a.latest && a.latest.state !== "ready" && a.latest.state !== "failed");
+    } catch (e) { /* keep old state */ }
+  }
+
+  async function pollAssetOnce() {
+    const a = S.asset;
+    const v = a.latest && a.latest.asset_ver;
+    if (!S.did || !v) { stopAssetPoll(); return; }
+    try {
+      const r = await api(`/api/device/${encodeURIComponent(S.did)}/asset/${v}`, { noAuthRedirect: true });
+      a.latest = r;
+      a.polling = r.state !== "ready" && r.state !== "failed";
+      if (a.polling) {
+        a.pollTimer = setTimeout(pollAssetOnce, 2000);
+      } else {
+        await loadAssetState();
+        a.polling = false;
+        if (location.pathname === "/") renderHome();
+        else rerenderAsset();
+      }
+    } catch (e) {
+      if (e.status === 401) { bootToScan(e); return; }
+      a.pollTimer = setTimeout(pollAssetOnce, 3000);
+    }
+  }
+
+  function startAssetPoll() {
+    stopAssetPoll();
+    S.asset.polling = true;
+    S.asset.pollTimer = setTimeout(pollAssetOnce, 1500);
+  }
+
+  function rerenderAsset() {
+    const sec = document.getElementById("sec-asset");
+    if (!sec) return;
+    const tmp = document.createElement("div");
+    tmp.innerHTML = renderAssetCard();
+    const fresh = tmp.firstElementChild;
+    if (fresh) sec.replaceWith(fresh);
+  }
+
+  function submitAsset() {
+    const a = S.asset;
+    if (a.submitting) return;
+    const isRegen = a.mode === "regen";
+    if (!isRegen && !a.file) { a.formErr = "请先选择一张图片"; rerenderAsset(); return; }
+    if (!a.assetType) { a.formErr = "请选择素材类型"; rerenderAsset(); return; }
+    if (!isRegen && !document.getElementById("asset-consent").checked) {
+      a.formErr = "请先勾选《形象生成同意书》"; rerenderAsset(); return;
+    }
+    a.formErr = "";
+    a.submitting = true;
+    rerenderAsset();
+    if (isRegen) {
+      // need current latest version in state; use data-v on button stored in S.asset._regenVer fallback latest
+      const ver = a._regenVer || (a.latest && a.latest.asset_ver);
+      const body = { style_tags: a.tag ? [a.tag] : [] };
+      if (a.assetType) body.asset_type = a.assetType;
+      api(`/api/device/${encodeURIComponent(S.did)}/asset/${ver}/regenerate`, { method: "POST", body })
+        .then((r) => {
+          a.submitting = false; resetAssetForm();
+          return afterAssetSubmit(r);
+        })
+        .catch((e) => { a.submitting = false; a.formErr = e.message; rerenderAsset(); });
+    } else {
+      const fd = new FormData();
+      fd.append("image", a.file);
+      fd.append("asset_type", a.assetType);
+      fd.append("consent", "true");
+      if (a.tag) fd.append("style_tags", a.tag);
+      api(`/api/device/${encodeURIComponent(S.did)}/asset`, { method: "POST", form: fd })
+        .then((r) => {
+          a.submitting = false; resetAssetForm();
+          return afterAssetSubmit(r);
+        })
+        .catch((e) => { a.submitting = false; a.formErr = e.message; rerenderAsset(); });
+    }
+  }
+
+  async function afterAssetSubmit(r) {
+    const a = S.asset;
+    if (r && r.asset) a.latest = r.asset;
+    a.latest = Object.assign({}, a.latest || {}, { state: r.state, asset_ver: r.asset_ver });
+    a.polling = r.state !== "ready" && r.state !== "failed";
+    showToast("已提交，正在生成形象");
+    await loadAssetState();
+    rerenderAsset();
+    if (a.polling) startAssetPoll();
+  }
+
+  function assetConfirm(ver) {
+    api(`/api/device/${encodeURIComponent(S.did)}/asset/${ver}/confirm`, { method: "POST" })
+      .then(async () => {
+        showToast("已换上新的形象，正在下发到设备");
+        await syncAfterAssetChange();
+      })
+      .catch((e) => { if (e.status !== 401) showToast(e.message); });
+  }
+
+  function assetDefault() {
+    if (!confirm("确定切换回默认形象吗？")) return;
+    api(`/api/device/${encodeURIComponent(S.did)}/asset/default`, { method: "POST" })
+      .then(async () => {
+        showToast("已切回默认形象");
+        await syncAfterAssetChange();
+      })
+      .catch((e) => { if (e.status !== 401) showToast(e.message); });
   }
 
   /* ------------------------------------------------------------- help */
@@ -606,6 +949,65 @@
     else if (act === "show-qr") { doShowQr(); }
     else if (act === "unbind") { doUnbind(); }
     else if (act === "qr-close") { const p = document.getElementById("qr-panel"); if (p) p.remove(); }
+    // ---- P4 asset actions
+    else if (act === "asset-upload-open") {
+      resetAssetForm();
+      S.asset.formOpen = true; S.asset.mode = "upload";
+      rerenderAsset();
+    }
+    else if (act === "asset-regen-open") {
+      const a = S.asset;
+      resetAssetForm();
+      a.formOpen = true; a.mode = "regen";
+      a._regenVer = parseInt(v, 10) || (a.latest && a.latest.asset_ver);
+      a.assetType = (a.latest && a.latest.asset_type) || "pet";
+      const prev = (a.latest && a.latest.style_tags) || [];
+      a.tag = prev.length ? prev[0] : "";
+      rerenderAsset();
+    }
+    else if (act === "asset-type") {
+      S.asset.assetType = v;
+      rerenderAsset();
+    }
+    else if (act === "asset-tag") {
+      S.asset.tag = (v === "") ? "" : (S.asset.tag === v ? "" : v);
+      rerenderAsset();
+    }
+    else if (act === "asset-cancel") { resetAssetForm(); rerenderAsset(); }
+    else if (act === "asset-submit") { submitAsset(); }
+    else if (act === "asset-confirm") { assetConfirm(parseInt(v, 10)); }
+    else if (act === "asset-default") { assetDefault(); }
+  });
+
+  document.addEventListener("change", (ev) => {
+    const t = ev.target;
+    if (!t) return;
+    if (t.id === "asset-file" && t.files && t.files[0]) {
+      const f = t.files[0];
+      if (f.size > 10 * 1024 * 1024) {
+        S.asset.formErr = "图片不能超过 10MB";
+        rerenderAsset();
+        return;
+      }
+      if (S.asset.file && S.asset.file._previewUrl) { try { URL.revokeObjectURL(S.asset.file._previewUrl); } catch (e) { /* */ } }
+      try { f._previewUrl = URL.createObjectURL(f); } catch (e) { /* */ }
+      S.asset.file = f;
+      S.asset.formErr = "";
+      rerenderAsset();
+    } else if (t.id === "asset-consent") {
+      S.asset.consent = !!t.checked;
+    } else if (t.id === "w_asset_file" && t.files && t.files[0]) {
+      const f = t.files[0];
+      if (f.size > 10 * 1024 * 1024) {
+        showToast("图片不能超过 10MB");
+        t.value = "";
+        return;
+      }
+      if (S.wizard) {
+        S.wizard.data.asset_file = f;
+        renderWizard();
+      }
+    }
   });
 
   window.addEventListener("popstate", () => render());

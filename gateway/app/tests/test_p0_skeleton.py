@@ -151,7 +151,7 @@ def test_migrate_creates_all_tables(tmp_path):
     db.connect()
     try:
         ran = db.migrate()
-        assert ran == [1]
+        assert ran == [1, 2]  # 001_init + 002_assets_delivery (P4)
         tables = {r[0] for r in db.run_sync(
             lambda c: c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall())}
         expected = {

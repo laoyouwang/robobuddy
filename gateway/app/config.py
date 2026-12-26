@@ -200,6 +200,17 @@ def validate(raw: dict) -> ConfigSnapshot:  # noqa: C901 - explicit schema check
           "generation.daily_limit must be int >= 0")
     _need(isinstance(gen.get("monthly_limit"), int) and gen["monthly_limit"] >= 0,
           "generation.monthly_limit must be int >= 0")
+    if gen.get("limit_text") is not None:
+        _need(isinstance(gen["limit_text"], str) and gen["limit_text"],
+              "generation.limit_text must be non-empty string")
+    if gen.get("style_tags") is not None:
+        st = gen["style_tags"]
+        _need(isinstance(st, list) and 1 <= len(st) <= 8,
+              "generation.style_tags must be a list of 1..8 strings")
+        for i, t in enumerate(st):
+            _need(isinstance(t, str) and t.strip() and len(t) <= 8,
+                  f"generation.style_tags[{i}] must be a non-empty string <= 8 chars")
+        _need(len(set(st)) == len(st), "generation.style_tags contains duplicates")
 
     # S-08 security
     sec = raw["security"]

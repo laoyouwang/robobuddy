@@ -14,7 +14,7 @@ P1 scope (doc/07 §5.1 §5.2, 06 §8):
     (07 §4.2), wired from ConfigManager.on_system_change in server.py.
 
 Plain-HTTP probes on the same port (no Upgrade header): /health, /stats.
-asset_*/device_clear/unbind land in P2~P5.
+asset_get/asset_ack + RBA1 binary chunks land in P4; device_clear in P5.
 """
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ from websockets.datastructures import Headers
 from websockets.http11 import Response
 from websockets.asyncio.server import serve
 
+from . import assets as assetsmod
 from . import db as dbmod
 from . import metrics
 from .config import build_device_cfg, build_profile_patch, build_system_patch
@@ -56,6 +57,7 @@ class DeviceConn:
         self.hb_last = time.time()
         self.quiet = False
         self.bat: tuple | None = None   # (bat, vbus, at)
+        self.asset_broken: int | None = None  # pack ver whose delivery was given up
 
 
 # ---------------------------------------------------------------- registry
@@ -157,12 +159,13 @@ class WsServer:
     """Owns the websockets server on 8787."""
 
     def __init__(self, host: str, port: int, *, registry: DeviceRegistry,
-                 db=None, cfg=None):
+                 db=None, cfg=None, assets=None):
         self.host = host
         self.port = port
         self.registry = registry
         self.db = db
         self.cfg = cfg
+        self.assets = assets
         self._server = None
         self._sweep_task: asyncio.Task | None = None
 
@@ -302,6 +305,8 @@ class WsServer:
             ttl = int((snap.security if snap else {}).get("pair_code_ttl_s", 300))
             k = await self.db.run(lambda c: self._issue_code_tx(c, did, ttl))
             await sess.send_json({"type": "pair_code", "k": k})
+        else:
+            await self._push_pending_asset(dc, did)
         log.info("HELLO device=%s proto=2 bound=%s cfg_ver=%d cfg=%s greet=%s remote=%s",
                  did, dc.bound, cur_ver, cfg_wanted, greet_new, conn.remote_address)
 
@@ -339,6 +344,46 @@ class WsServer:
         bat = evt.get("bat")
         vbus = evt.get("vbus")
         self.registry.heartbeat(dc.device_id, bat, vbus)
+
+    # -- asset_get / asset_ack (07 §7.2) ----------------------------------
+    @staticmethod
+    def _asset_int(evt: dict, key: str) -> int | None:
+        v = evt.get(key)
+        if isinstance(v, bool):
+            return None
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return None
+
+    async def _on_asset_get(self, dc: DeviceConn, evt: dict) -> None:
+        ver = self._asset_int(evt, "asset_ver")
+        if ver is None:
+            await self._send(dc.conn, {"type": "error", "code": "bad_request"})
+            return
+        if dc.proto >= 2 and not dc.bound:
+            await self._send(dc.conn, {"type": "error", "code": "not_bound"})
+            return
+        off = self._asset_int(evt, "offset")
+        if off is None:
+            off = 0
+        if self.assets is None:
+            await self._send(dc.conn, {"type": "error", "code": "not_implemented"})
+            return
+        await self.assets.on_asset_get(dc, ver, max(0, off))
+
+    async def _on_asset_ack(self, dc: DeviceConn, evt: dict) -> None:
+        ver = self._asset_int(evt, "asset_ver")
+        if ver is None:
+            await self._send(dc.conn, {"type": "error", "code": "bad_request"})
+            return
+        if dc.proto >= 2 and not dc.bound:
+            await self._send(dc.conn, {"type": "error", "code": "not_bound"})
+            return
+        if self.assets is None:
+            return
+        ok = evt.get("ok")
+        await self.assets.on_asset_ack(dc, ver, bool(ok) if ok is not None else False)
 
     # -- cfg push --------------------------------------------------------
     def _patch_for(self, snap, prof: dict) -> dict:
@@ -422,6 +467,36 @@ class WsServer:
         log.info("show_qr pushed dev=%s", device_id)
         return True
 
+    async def notify_asset_ready(self, device_id: str, asset_ver: int,
+                                 size: int, sha: str) -> bool:
+        """Asset finished generating (07 §7.1 step 5e): tell an online bound device."""
+        dc = self.registry.conns.get(device_id)
+        if dc is None or dc.proto < 2 or dc.bound is not True:
+            return False
+        try:
+            await self._send(dc.conn, {"type": "asset_ready", "asset_ver": int(asset_ver),
+                                       "size": int(size), "sha": str(sha or "")})
+        except Exception:  # noqa: BLE001
+            return False
+        log.info("asset_ready pushed dev=%s ver=%s", device_id, asset_ver)
+        return True
+
+    async def _push_pending_asset(self, dc: DeviceConn, did: str) -> None:
+        """On hello: re-announce the newest ready asset until the device acks it."""
+        if self.db is None:
+            return
+        try:
+            row = await self.db.run(lambda c: assetsmod.get_asset_tx(c, did))
+        except Exception:  # noqa: BLE001
+            return
+        if not row or row.get("state") != "ready" or row.get("delivered_at"):
+            return
+        if int(row.get("deliver_fails") or 0) >= assetsmod.REVIEW_FAIL_LIMIT:
+            return
+        await self.notify_asset_ready(did, int(row["asset_ver"]),
+                                      int(row.get("pack_size") or 0),
+                                      row.get("pack_sha") or "")
+
     async def broadcast_system_change(self, snap=None) -> int:
         """System config changed (07 §4.2): cfg_ver += 1 for all, push to bound v2s.
 
@@ -464,6 +539,12 @@ class WsServer:
         try:
             async for msg in conn:
                 if isinstance(msg, bytes):
+                    if len(msg) >= 8 and msg[:4] == assetsmod.RBA_MAGIC:
+                        # binary asset frame from the device (07 §5.2 on_chunk):
+                        # the gateway is the sender; anything inbound is ignored
+                        log.debug("ignored inbound RBA1 frame dev=%s len=%d",
+                                  dc.device_id, len(msg))
+                        continue
                     if len(buf) + len(msg) > MAX_PCM_BYTES:
                         log.warning("pcm buffer over %d bytes, drop and wait for stop", MAX_PCM_BYTES)
                         buf.clear()
@@ -485,6 +566,10 @@ class WsServer:
                     await self._on_cfg_ack(dc, evt)
                 elif t == "hb":
                     await self._on_hb(dc, evt)
+                elif t == "asset_get":
+                    await self._on_asset_get(dc, evt)
+                elif t == "asset_ack":
+                    await self._on_asset_ack(dc, evt)
                 elif t == "ping":
                     await self._send(conn, {"type": "pong", "ts": int(time.time() * 1000)})
                 elif t == "start":

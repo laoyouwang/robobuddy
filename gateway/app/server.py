@@ -33,6 +33,7 @@ if __package__ in (None, ""):
         sys.path.insert(0, str(_pkg.parent))
         __package__ = _pkg.name
 
+from . import assets as assetsmod  # noqa: E402
 from . import http_api  # noqa: E402
 from . import memory  # noqa: E402
 from . import metrics  # noqa: E402
@@ -126,6 +127,15 @@ async def main() -> None:
 
     ws = WsServer(GW_HOST, GW_PORT, registry=registry, db=db, cfg=cfg)
     await ws.start()
+
+    # 4) asset pipeline (P4): per-device generation queue + pack delivery
+    assets = assetsmod.AssetService(db=db, cfg=cfg, ws=ws, registry=registry)
+    ws.assets = assets
+    await assets.start()
+    try:
+        (DATA_DIR / "files").mkdir(parents=True, exist_ok=True)
+    except OSError as e:  # local dev: /opt/robobuddy not writable
+        log.warning("cannot create files dir %s: %s", DATA_DIR / "files", e)
     _bg_tasks: set[asyncio.Task] = set()
 
     # system config bumped -> cfg_ver += 1 for all devices + cfg_update broadcast
@@ -141,6 +151,7 @@ async def main() -> None:
     cfg.on_system_change.append(_on_system_change)
 
     ctx["ws"] = ws
+    ctx["assets"] = assets
     api_app = build_api_app(ctx)
     runner = web.AppRunner(api_app, access_log=None)
     await runner.setup()
@@ -168,6 +179,12 @@ async def main() -> None:
                         log.info("memory decay: %s", dm)
             except Exception:  # noqa: BLE001
                 log.exception("memory decay failed")
+            try:
+                gc = await assetsmod.cleanup_files(db)
+                if any(gc.values()):
+                    log.info("asset file cleanup: %s", gc)
+            except Exception:  # noqa: BLE001
+                log.exception("asset file cleanup failed")
 
     hk_task = asyncio.create_task(_housekeeping())
 
@@ -185,6 +202,10 @@ async def main() -> None:
         hk_task.cancel()
         try:
             await memory.wait_idle(timeout=2.0)  # let in-flight extractions finish
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            await asyncio.wait_for(assets.stop(), timeout=2.0)
         except Exception:  # noqa: BLE001
             pass
         await ws.stop()

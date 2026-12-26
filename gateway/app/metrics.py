@@ -20,6 +20,7 @@ STATS = {
     "recent": [],     # last 20 turn records
     "memory_extract_fail": 0,
     "asset_jobs": 0,
+    "asset_sent": 0,
     "quota_hits": 0,
 }
 

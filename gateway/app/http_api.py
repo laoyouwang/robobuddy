@@ -13,7 +13,8 @@ Routes (P2):
   GET  /api/device/{did}/state          light poll: online + battery (5s)
   GET  /health                          (kept from P0)
 
-Asset / quota endpoints belong to P4 (assets.py) and answer 501 for now.
+Asset / quota endpoints (P4): POST /asset, GET /asset/{ver}, /preview,
+/regenerate, /confirm, /default, /quota (assets.py).
 
 Auth: cookie `rb_sid` -> web_sessions -> active binding for the same device.
 Errors: {"error":"<code>","text":"<中文>"} (07 §8.2). Auth is checked in each
@@ -29,6 +30,7 @@ from typing import Any
 
 import aiohttp.web as web
 
+from . import assets as assetmod
 from . import db as dbmod
 from . import pairing
 from .config import ASSET_TYPES, AUDIENCES, PERSONAS
@@ -46,6 +48,12 @@ OK_TEXT = {
     "offline": "设备离线，请长按设备屏幕 → 重新出码",
     "not_implemented": "该功能尚未开放",
     "rate_limited": "操作太频繁，请稍后再试",
+    "quota_exceeded": "今天的生成次数用完了，明天再来吧",
+    "review_rejected": "这张图片没有通过内容审核，请换一张试试",
+    "review_error": "图片审核服务暂时不可用，请稍后再试",
+    "busy": "形象正在生成中，请稍候",
+    "not_ready": "形象还在生成中",
+    "asset_failed": "形象下发失败",
 }
 
 # ---- profile validation (06 6.1~6.3) ---------------------------------------
@@ -161,6 +169,7 @@ class ApiCtx:
         self.cfg = self.app_ctx["cfg"]
         self.registry = self.app_ctx["registry"]
         self.ws = self.app_ctx.get("ws")
+        self.assets = self.app_ctx.get("assets")
         self.guard: PairGuard = self.app_ctx.get("pair_guard") or PairGuard()
         self.sid = request.cookies.get(COOKIE)
 
@@ -308,6 +317,7 @@ async def session_info(request: web.Request) -> web.Response:
         "profile": _profile_view(prof, snap),
         "device": {"online": st["online"], "bat": st["bat"], "vbus": st["vbus"],
                    "fw": dev.get("fw"), "cfg_ver": dev["cfg_ver"]},
+        "avatar_preview_url": _avatar_url(dev, prof, snap),
     })
 
 
@@ -318,9 +328,18 @@ async def get_device(request: web.Request) -> web.Response:
     if err is not None:
         return err
     snap = api.snap()
-    dev, prof = await api.db.run(
-        lambda c: (dbmod.get_device(c, did), dbmod.ensure_profile(c, did)))
+    dev, prof, latest = await api.db.run(lambda c: (
+        dbmod.get_device(c, did), dbmod.ensure_profile(c, did),
+        assetmod.get_asset_tx(c, did)))
     st = _device_state(api.registry, did)
+    svc = api.assets
+    latest_view = None
+    if latest is not None:
+        if svc is None:
+            svc = assetmod.AssetService(db=api.db, cfg=api.cfg)
+        latest_view = svc.view(latest, snap)
+        latest_view["is_current"] = int(prof.get("asset_ver") or 0) == int(
+            latest["asset_ver"])
     return web.json_response({
         "device_id": did,
         "online": st["online"],
@@ -335,11 +354,12 @@ async def get_device(request: web.Request) -> web.Response:
         "default_asset_ver": snap.default_asset["asset_ver"] if snap else None,
         "asset_url": f"/api/device/{did}/asset/{prof['asset_ver']}/preview"
         if prof["asset_ver"] else None,
+        "asset": latest_view,
     })
 
 
 def _avatar_url(dev: dict, prof: dict, snap) -> str:
-    """Preview URL placeholder: the default asset has no HTTP asset in P2."""
+    """Current avatar preview: the confirmed custom asset (P4) or the default svg."""
     ver = prof.get("asset_ver") or 0
     if ver:
         return f"/api/device/{dev['device_id']}/asset/{ver}/preview"
@@ -483,6 +503,231 @@ async def device_state(request: web.Request) -> web.Response:
     })
 
 
+# ---------------------------------------------------------------- assets (P4)
+ASSET_FILE_MAX = 12 * 1024 * 1024
+
+
+async def _read_upload(request: web.Request) -> tuple[bytes | None, str | None, dict]:
+    """Parse a multipart upload. Returns (image_bytes, mime, fields)."""
+    if request.content_type not in ("multipart/form-data",):
+        return None, None, {}
+    fields: dict[str, str] = {}
+    data: bytes | None = None
+    mime: str | None = None
+    try:
+        reader = await request.multipart()
+    except Exception:  # noqa: BLE001
+        return None, None, fields
+    while True:
+        try:
+            part = await reader.next()
+        except Exception:  # noqa: BLE001
+            break
+        if part is None:
+            break
+        name = part.name or ""
+        if name == "image":
+            mime = part.headers.get("Content-Type") or (
+                getattr(part, "content_type", None))
+            chunks = bytearray()
+            while True:
+                b = await part.read_chunk(65536)
+                if not b:
+                    break
+                chunks += b
+                if len(chunks) > ASSET_FILE_MAX:
+                    break
+            data = bytes(chunks)
+        else:
+            try:
+                fields[name] = (await part.text()).strip()
+            except Exception:  # noqa: BLE001
+                fields[name] = ""
+    return data, mime, fields
+
+
+def _asset_error(res: dict) -> web.Response:
+    code = res.get("code") or "bad_request"
+    status = int(res.get("status") or 400)
+    text = res.get("text") or OK_TEXT.get(code) or "操作失败，请稍后重试"
+    return web.json_response({"error": code, "text": text}, status=status)
+
+
+def _asset_service(api: ApiCtx, *, need_queue: bool = False) -> assetmod.AssetService:
+    if api.assets is not None:
+        return api.assets
+    if need_queue:
+        raise web.HTTPServiceUnavailable(
+            text=json.dumps({"error": "not_implemented", "text": OK_TEXT["not_implemented"]},
+                            ensure_ascii=False),
+            content_type="application/json")
+    return assetmod.AssetService(db=api.db, cfg=api.cfg)
+
+
+async def post_asset(request: web.Request) -> web.Response:
+    """POST /api/device/{did}/asset: multipart image + asset_type + consent."""
+    api = ApiCtx(request)
+    did = request.match_info["did"]
+    _sess, err = await api.guarded(did)
+    if err is not None:
+        return err
+    svc = _asset_service(api, need_queue=True)
+    snap = api.snap()
+    data, mime, fields = await _read_upload(request)
+    res = await svc.handle_upload(
+        did, snap=snap, data=data, asset_type=(fields.get("asset_type") or "").strip(),
+        consent=fields.get("consent"), mime=mime,
+        style_tags=_parse_tags(fields.get("style_tags")),
+    )
+    if not res.get("ok"):
+        return _asset_error(res)
+    row = res["asset"]
+    return web.json_response({"ok": True, "asset": svc.view(row, snap),
+                              "asset_ver": res["asset_ver"], "state": row["state"]},
+                             status=202)
+
+
+def _parse_tags(raw: Any) -> list[str] | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw][:3]
+    s = str(raw).strip()
+    if not s:
+        return None
+    if s.startswith("["):
+        try:
+            return [str(x).strip() for x in json.loads(s)][:3]
+        except Exception:  # noqa: BLE001
+            return None
+    return [p.strip() for p in s.replace("，", ",").split(",") if p.strip()][:3]
+
+
+async def get_asset(request: web.Request) -> web.Response:
+    """GET /api/device/{did}/asset/{ver}: generation state + preview URL."""
+    api = ApiCtx(request)
+    did = request.match_info["did"]
+    _sess, err = await api.guarded(did)
+    if err is not None:
+        return err
+    try:
+        ver = int(request.match_info["ver"])
+    except (TypeError, ValueError):
+        return _err("bad_request", 400)
+    svc = _asset_service(api)
+    snap = api.snap()
+    row = await api.db.run(lambda c: assetmod.get_asset_tx(c, did, ver))
+    if row is None:
+        return _err("not_found", 404, "形象版本不存在")
+    prof = await api.db.run(lambda c: dbmod.ensure_profile(c, did))
+    out = svc.view(row, snap)
+    out["is_current"] = int(prof.get("asset_ver") or 0) == ver
+    return web.json_response(out)
+
+
+async def asset_preview(request: web.Request) -> web.Response:
+    """GET /api/device/{did}/asset/{ver}/preview: base frame JPEG of a ready asset."""
+    api = ApiCtx(request)
+    did = request.match_info["did"]
+    _sess, err = await api.guarded(did)
+    if err is not None:
+        return err
+    try:
+        ver = int(request.match_info["ver"])
+    except (TypeError, ValueError):
+        return _err("bad_request", 400)
+    row = await api.db.run(lambda c: assetmod.get_asset_tx(c, did, ver))
+    if row is None or row.get("state") != "ready":
+        return _err("not_found", 404, "形象版本不存在")
+    fp = assetmod.frames_dir(assetmod.safe_did(did), ver) / "base.jpg"
+    if not fp.exists():
+        return _err("not_found", 404, "形象预览不存在")
+    return web.Response(body=fp.read_bytes(), content_type="image/jpeg",
+                        headers={"Cache-Control": "private, max-age=300"})
+
+
+async def regenerate_asset(request: web.Request) -> web.Response:
+    """POST /api/device/{did}/asset/{ver}/regenerate {asset_type?, style_tags?}."""
+    api = ApiCtx(request)
+    did = request.match_info["did"]
+    _sess, err = await api.guarded(did)
+    if err is not None:
+        return err
+    try:
+        ver = int(request.match_info["ver"])
+    except (TypeError, ValueError):
+        return _err("bad_request", 400)
+    try:
+        body = await request.json()
+    except (json.JSONDecodeError, ValueError):
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    at = body.get("asset_type")
+    at = str(at).strip() if at is not None else None
+    if at == "":
+        at = None
+    tags = None
+    if "style_tags" in body and body["style_tags"] is not None:
+        tags = _parse_tags(body["style_tags"])
+        if tags is None and body["style_tags"] not in ("", []):
+            return _err("bad_request", 400, "风格标签不合法")
+    svc = _asset_service(api, need_queue=True)
+    res = await svc.handle_regenerate(did, ver, snap=api.snap(),
+                                      asset_type=at, style_tags=tags)
+    if not res.get("ok"):
+        return _asset_error(res)
+    return web.json_response({"ok": True, "asset": svc.view(res["asset"], api.snap()),
+                              "asset_ver": res["asset_ver"], "state": res["state"]},
+                             status=202)
+
+
+async def confirm_asset(request: web.Request) -> web.Response:
+    """POST /api/device/{did}/asset/{ver}/confirm: finalize + push cfg_update."""
+    api = ApiCtx(request)
+    did = request.match_info["did"]
+    _sess, err = await api.guarded(did)
+    if err is not None:
+        return err
+    try:
+        ver = int(request.match_info["ver"])
+    except (TypeError, ValueError):
+        return _err("bad_request", 400)
+    svc = _asset_service(api, need_queue=True)
+    res = await svc.confirm(did, ver)
+    if not res.get("ok"):
+        return _asset_error(res)
+    return web.json_response({"ok": True, "asset_ver": res["asset_ver"],
+                              "asset_type": res.get("asset_type"),
+                              "cfg_ver": res["cfg_ver"], "sha": res.get("sha"),
+                              "size": res.get("size")})
+
+
+async def asset_default(request: web.Request) -> web.Response:
+    """POST /api/device/{did}/asset/default: switch back to the built-in asset."""
+    api = ApiCtx(request)
+    did = request.match_info["did"]
+    _sess, err = await api.guarded(did)
+    if err is not None:
+        return err
+    svc = _asset_service(api, need_queue=True)
+    res = await svc.use_default(did)
+    return web.json_response({"ok": True, "asset_ver": 0, "cfg_ver": res["cfg_ver"],
+                              "asset_type": None})
+
+
+async def get_quota(request: web.Request) -> web.Response:
+    """GET /api/device/{did}/quota: remaining generation quota (day/month)."""
+    api = ApiCtx(request)
+    did = request.match_info["did"]
+    _sess, err = await api.guarded(did)
+    if err is not None:
+        return err
+    snap = api.snap()
+    counts = await api.db.run(lambda c: assetmod.quota_counts_tx(c, did))
+    return web.json_response(assetmod.quota_view(snap, counts))
+
+
 async def not_implemented(request: web.Request) -> web.Response:
     """P4 placeholders: still require a valid session (no anonymous probing)."""
     api = ApiCtx(request)
@@ -513,13 +758,14 @@ def build_api_app(ctx: dict) -> web.Application:
     app.router.add_get("/api/device/{did}/legacy_hint", legacy_hint)
     app.router.add_get("/api/device/{did}/state", device_state)
 
-    # P4 owns assets; explicit 501 placeholders keep the contract visible
-    app.router.add_post("/api/device/{did}/asset", not_implemented)
-    app.router.add_get("/api/device/{did}/asset/{ver}", not_implemented)
-    app.router.add_post("/api/device/{did}/asset/{ver}/regenerate", not_implemented)
-    app.router.add_post("/api/device/{did}/asset/{ver}/confirm", not_implemented)
-    app.router.add_post("/api/device/{did}/asset/default", not_implemented)
-    app.router.add_get("/api/device/{did}/quota", not_implemented)
+    # P4 assets: upload / status / preview / regenerate / confirm / default / quota
+    app.router.add_post("/api/device/{did}/asset", post_asset)
+    app.router.add_get("/api/device/{did}/asset/{ver}", get_asset)
+    app.router.add_get("/api/device/{did}/asset/{ver}/preview", asset_preview)
+    app.router.add_post("/api/device/{did}/asset/{ver}/regenerate", regenerate_asset)
+    app.router.add_post("/api/device/{did}/asset/{ver}/confirm", confirm_asset)
+    app.router.add_post("/api/device/{did}/asset/default", asset_default)
+    app.router.add_get("/api/device/{did}/quota", get_quota)
 
     app.router.add_route("*", "/{tail:.*}", not_found)
     app["ctx"] = ctx

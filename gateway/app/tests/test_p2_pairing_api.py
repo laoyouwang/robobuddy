@@ -355,12 +355,18 @@ def test_api_requires_session_and_hides_other_devices(tmp_path):
                     assert j["ok"] is True and r.cookies.get("rb_sid")
                 async with s.get(f"{base}/api/device/esp32-other/profile") as r:
                     assert r.status == 403
-                # asset placeholders: 401 anonymous, 501 with a valid session
+                # asset endpoints (P4): 401 anonymous, real handlers with a session
                 async with aiohttp.ClientSession() as anon:
                     async with anon.get(f"{base}/api/device/{did}/quota") as r:
                         assert r.status == 401
                 async with s.get(f"{base}/api/device/{did}/quota") as r:
-                    assert r.status == 501 and (await r.json())["error"] == "not_implemented"
+                    assert r.status == 200
+                    j = await r.json()
+                    assert j["daily_limit"] >= 0 and j["today_left"] >= 0
+                    assert j["month_left"] >= 0 and j["limit_text"]
+                async with s.get(f"{base}/api/device/{did}/asset/99") as r:
+                    assert r.status == 404
+                    assert (await r.json())["error"] == "not_found"
                 async with s.get(f"{base}/nope") as r:
                     assert r.status == 404
         finally:
