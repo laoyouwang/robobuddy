@@ -19,3 +19,7 @@ firmware/robo_buddy/log.robo_buddy.*.txt
 # 本地工具与临时文件
 .workbuddy/
 .DS_Store
+
+# pytest 临时目录（sandbox 用工作区内 TMPDIR）
+.pytest-tmp/
+.smoke/

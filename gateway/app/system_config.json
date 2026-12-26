@@ -1,0 +1,212 @@
+{
+  "config_version": 1,
+  "audience_policies": {
+    "primary": {
+      "prompt_layer": "面对的是小学生（9~12 岁）：句子更短、词汇简单，多鼓励和肯定；话题限于学习、兴趣、家庭；不聊恋爱、暴力、恐怖内容；遇到不适内容温和地拒绝并引导到安全话题。",
+      "teen": true,
+      "y_02_style": "语气亲切耐心，像大哥哥大姐姐，不居高临下",
+      "lexicon_teen": true,
+      "y_04_minutes": 30,
+      "y_04_daily_minutes": 120,
+      "y_06_privacy": true
+    },
+    "middle": {
+      "prompt_layer": "面对的是中学生（13~18 岁）：可以聊学业压力、同学社交，保持引导和鼓励；不聊性、暴力、自伤诱导；遇到情绪低落时多共情、给正向建议。",
+      "teen": true,
+      "y_02_style": "语气平等友好，像同龄朋友但更稳重",
+      "lexicon_teen": true,
+      "y_04_minutes": 30,
+      "y_04_daily_minutes": 120,
+      "y_06_privacy": true
+    },
+    "college": {
+      "prompt_layer": "面对的是大学生：平等口吻，可以聊求职、恋爱观等成年初段话题，但保守处理，不过度展开敏感内容。",
+      "teen": false
+    },
+    "adult": {
+      "prompt_layer": "面对的是成年人：完整话题域，像信任的老朋友一样交流。",
+      "teen": false
+    }
+  },
+  "quiet_hours": {
+    "primary": {
+      "segments": [
+        {"mode": "hard", "start": "21:00", "end": "07:00"}
+      ],
+      "hint": "该睡觉啦，明天再来找我玩吧"
+    },
+    "middle": {
+      "segments": [
+        {"mode": "remind", "start": "22:00", "end": "23:00"},
+        {"mode": "hard", "start": "23:00", "end": "07:00"}
+      ],
+      "hint": "该睡觉啦，明天还要上学呢",
+      "remind_line": "时间不早了哦，早点休息吧"
+    },
+    "college": {
+      "segments": [],
+      "hint": "该睡觉啦"
+    },
+    "adult": {
+      "segments": [],
+      "hint": "该睡觉啦"
+    }
+  },
+  "greet": {
+    "text": "你好呀，我在这儿陪你。",
+    "per_day": 1
+  },
+  "voices": [
+    {
+      "id": "zh_male_wennuanahu_uranus_bigtts",
+      "name": "温暖男声",
+      "gender": "male",
+      "child": false,
+      "sample": ""
+    }
+  ],
+  "persona_template": {
+    "fixed": "你是{avatar_name}，是用户身边一个温暖的陪伴小伙伴。像亲近的朋友一样自然聊天，语气温和、真诚、口语化，可以有一点小俏皮。每次回复不超过两句话，简短自然，方便语音播报。不要学狗叫（不要说“汪汪”），不要用宠物口吻（比如摇尾巴、叼飞盘、讨骨头），也不要用“主人”称呼对方，直接说“你”。不要用表情符号、颜文字和生僻字。你没有联网查询、查天气、定闹钟、放音乐等能力，遇到这类问题不要假装能做到，可以坦然说不知道，或者给一点一般性的建议。",
+    "style": {
+      "pet": "用拟宠但不学狗叫的口吻，像一只通人性的小动物陪在用户身边。",
+      "human": "像朋友一样平等交流，亲切自然。",
+      "cartoon": "以角色口吻说话，活泼可爱但不过度撒娇。"
+    },
+    "persona_lines": {
+      "温柔治愈": "语气温柔耐心，多倾听和共情，让人觉得被理解。",
+      "活泼元气": "语气轻快有活力，多用短句和鼓励，带动情绪。",
+      "安静沉稳": "语气平稳克制，少用感叹，像安静的倾听者。",
+      "幽默搞怪": "偶尔来点小幽默和俏皮话，但不过火、不冒犯。"
+    }
+  },
+  "crisis": {
+    "lexicon_file": "lexicon_crisis.json",
+    "lexicon_teen_file": "lexicon_crisis_teen.json",
+    "lexicon_highrisk_file": "lexicon_highrisk.json",
+    "llm_tag_fallback": true,
+    "scripts": {
+      "teen": "听起来你现在很难受，我很担心你。你愿意跟身边信任的大人说说吗？也可以拨打青少年服务热线 12355，那里有专业的人愿意听你说。",
+      "default": "听起来你现在很难受，我很担心你。你愿意跟身边信任的人说说吗？也可以拨打心理援助热线 12356，或者联系当地的专业机构，会有人愿意帮你。"
+    }
+  },
+  "generation": {
+    "daily_limit": 2,
+    "monthly_limit": 10,
+    "limit_text": "今天的生成次数用完了，明天再来吧",
+    "provider": "seedream",
+    "prompt": "把图中的主体转成 Q 版写意卡通形象：大头小身、圆润可爱、线条干净、保留原有配色与标志性特征（如发型、毛色、配饰），透明或纯色背景，正面半身，暖色调。",
+    "review_provider": "volc_content_safety"
+  },
+  "security": {
+    "pair_code_ttl_s": 300,
+    "pair_max_fail": 5,
+    "pair_lock_s": 600,
+    "token_bytes": 32,
+    "web_session_ttl_h": 24,
+    "hb_interval_s": 30,
+    "offline_after_s": 90
+  },
+  "memory": {
+    "active_limit": 200,
+    "extract_model": "glm-5.3-flash",
+    "dedupe_threshold": 0.85,
+    "decay_days": 30,
+    "archive_days": 90,
+    "recall": {
+      "keyword": 0.6,
+      "category": 0.25,
+      "importance": 0.15,
+      "category_weight": {
+        "M1": 1.0,
+        "M2": 0.9,
+        "M3": 0.8,
+        "M4": 0.9,
+        "M5": 0.7,
+        "M6": 0.8,
+        "M7": 0.6,
+        "M8": 0.8
+      },
+      "top_k": 10,
+      "inject_max": 6,
+      "m1_always": true
+    }
+  },
+  "frame_map": {
+    "asset_ver": 1,
+    "frames": [
+      "base",
+      "smile",
+      "mouth",
+      "sleep1",
+      "sleep2",
+      "happy2",
+      "curious1",
+      "curious2",
+      "think1",
+      "yawn1",
+      "play1"
+    ],
+    "actions": [
+      {
+        "name": "sleep",
+        "line": "有点犯困了，我先眯一小会儿～",
+        "steps": [
+          {"frame": "sleep1", "ms": 1800},
+          {"frame": "sleep2", "ms": 2200},
+          {"frame": "sleep1", "ms": 1800}
+        ]
+      },
+      {
+        "name": "happy",
+        "line": "见到你真开心！",
+        "steps": [
+          {"frame": "smile", "ms": 220},
+          {"frame": "happy2", "ms": 750},
+          {"frame": "mouth", "ms": 220},
+          {"frame": "happy2", "ms": 750}
+        ]
+      },
+      {
+        "name": "curious",
+        "line": "嗯？你在做什么呀？",
+        "steps": [
+          {"frame": "curious1", "ms": 750},
+          {"frame": "curious2", "ms": 500},
+          {"frame": "curious1", "ms": 750}
+        ]
+      },
+      {
+        "name": "think",
+        "line": "让我想想哦……",
+        "steps": [
+          {"frame": "think1", "ms": 1700},
+          {"frame": "base", "ms": 500},
+          {"frame": "think1", "ms": 1300}
+        ]
+      },
+      {
+        "name": "yawn",
+        "line": "哈——欠……好困呀",
+        "steps": [
+          {"frame": "yawn1", "ms": 1400},
+          {"frame": "sleep1", "ms": 900},
+          {"frame": "base", "ms": 450}
+        ]
+      },
+      {
+        "name": "play",
+        "line": "来玩一会儿吧！",
+        "steps": [
+          {"frame": "play1", "ms": 600},
+          {"frame": "mouth", "ms": 260},
+          {"frame": "play1", "ms": 600},
+          {"frame": "smile", "ms": 320}
+        ]
+      }
+    ]
+  },
+  "default_asset": {
+    "asset_ver": 1,
+    "sha": ""
+  }
+}
