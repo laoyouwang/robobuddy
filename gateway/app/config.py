@@ -253,6 +253,7 @@ class ConfigManager:
         self._lex_sig: dict[str, tuple[int, int]] = {}
         self.last_error: str | None = None
         self.on_change: list[Callable[[ConfigSnapshot], Any]] = []
+        self.on_system_change: list[Callable[[ConfigSnapshot], Any]] = []
         self._task = None
         self._sighup_installed = False
 
@@ -301,6 +302,7 @@ class ConfigManager:
             self.last_error = msg
             return False
         first = self._snap is None
+        prev = self._snap
         self._snap = snap
         self._lexicon = lex
         self._lex_sig = sigs
@@ -314,6 +316,13 @@ class ConfigManager:
                     cb(snap)
                 except Exception:  # noqa: BLE001
                     log.exception("on_change callback failed")
+            # system config bumped -> cfg_ver += 1 for all devices + broadcast (07 §4.2)
+            if prev is not None and snap.config_version > prev.config_version:
+                for cb in list(self.on_system_change):
+                    try:
+                        cb(snap)
+                    except Exception:  # noqa: BLE001
+                        log.exception("on_system_change callback failed")
         return True
 
     def reload(self) -> bool:
@@ -361,15 +370,18 @@ class ConfigManager:
 
 
 # ---------------------------------------------------------------- cfg build
-def build_device_cfg(snap: ConfigSnapshot, dev: dict, prof: dict, bound: bool) -> dict:
+def build_device_cfg(snap: ConfigSnapshot, dev: dict, prof: dict, bound: bool,
+                     *, include_greet: bool = False) -> dict:
     """Compose the device-facing cfg (doc/07 §4.3, 06 8.1).
 
-    Unbound devices only get cfg_ver + greet (no user config fields).
+    Unbound devices only get cfg_ver + greet (the pair page renders greet; no
+    user config fields at all, 06 11.14). For bound devices `include_greet` is
+    True only on the first connection of a natural day (06 11.22 / 07 §5.2).
     """
     if not bound:
         return {"cfg_ver": dev["cfg_ver"], "greet": snap.greet.get("text", "")}
     audience = prof.get("audience", "adult")
-    return {
+    out = {
         "cfg_ver": dev["cfg_ver"],
         # 一、用户配置（三块）
         "avatar_name": prof["avatar_name"],
@@ -383,6 +395,38 @@ def build_device_cfg(snap: ConfigSnapshot, dev: dict, prof: dict, bound: bool) -
         "audience": audience,
         "volume": prof["volume"],
         # 二、系统配置中需下发设备的项（按 audience 解析）
+        "quiet_hours": snap.quiet_hours_for(audience),
+        "voices": snap.voices,
+        "frame_map": snap.frame_map,
+        "default_asset_ver": snap.default_asset["asset_ver"],
+    }
+    if include_greet:
+        out["greet"] = snap.greet.get("text", "")
+    return out
+
+
+def build_profile_patch(snap: ConfigSnapshot, prof: dict) -> dict:
+    """User-config side of a cfg_update (changed by the config page, 06 8.2)."""
+    audience = prof.get("audience", "adult")
+    return {
+        "avatar_name": prof["avatar_name"],
+        "persona": prof["persona"],
+        "catchphrase": prof["catchphrase"] or "",
+        "voice": prof.get("voice") or snap.default_voice(),
+        "asset_type": prof.get("asset_type"),
+        "asset_ver": prof["asset_ver"],
+        "owner_nickname": prof["owner_nickname"],
+        "owner_gender": prof["owner_gender"],
+        "audience": audience,
+        "volume": prof["volume"],
+        # quiet_hours depends on audience, so a user-side change carries it too
+        "quiet_hours": snap.quiet_hours_for(audience),
+    }
+
+
+def build_system_patch(snap: ConfigSnapshot, audience: str) -> dict:
+    """System-config side of a cfg_update / cfg_update broadcast (07 §4.2)."""
+    return {
         "quiet_hours": snap.quiet_hours_for(audience),
         "greet": snap.greet.get("text", ""),
         "voices": snap.voices,

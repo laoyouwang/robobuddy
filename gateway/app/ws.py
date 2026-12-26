@@ -1,15 +1,20 @@
-"""Device WebSocket server (port 8787): v1 voice protocol + v2 skeleton.
+"""Device WebSocket server (port 8787): v1 voice protocol + v2 config protocol.
 
-P0 keeps the v1 protocol identical to gateway/server.py:
-  hello -> hello_ok(proto:1)
-  start -> started
-  binary PCM frames
-  stop  -> asr / reply / tts_start / PCM / tts_end
-  abort -> aborted
-  ping  -> pong
+P1 scope (doc/07 §5.1 §5.2, 06 §8):
+  * v1 legacy branch is byte-for-byte what P0 shipped: hello(proto 1) ->
+    hello_ok{proto:1, history_turns}; start/stop/abort/ping unchanged.
+  * v2 branch: hello{proto:2, cfg_ver, token} -> token check (06 11.14)
+      - bound  -> hello_ok{proto:2, cfg_ver, cfg?}  (cfg omitted when the
+        device already has the current version)
+      - unbound -> hello_ok{proto:2, cfg_ver, cfg:{cfg_ver[,greet]}} +
+        pair_code{k} (06 8.1/11.14)
+    cfg_ack  -> ack log, or idempotent re-push when versions mismatch
+    hb       -> in-memory bat/vbus + last hb (no DB write, 07 §5.2)
+  * system config bump -> all devices cfg_ver += 1 + cfg_update broadcast
+    (07 §4.2), wired from ConfigManager.on_system_change in server.py.
 
 Plain-HTTP probes on the same port (no Upgrade header): /health, /stats.
-v2 (cfg/pair_code/asset_*/hb/device_clear) lands in P1+ in `proto_v2` handlers.
+asset_*/device_clear/unbind land in P2~P5.
 """
 from __future__ import annotations
 
@@ -24,8 +29,11 @@ from websockets.datastructures import Headers
 from websockets.http11 import Response
 from websockets.asyncio.server import serve
 
+from . import db as dbmod
 from . import metrics
+from .config import build_device_cfg, build_profile_patch, build_system_patch
 from .dialog import Session
+from .pairing import issue_pair_code
 
 log = logging.getLogger("gateway.ws")
 
@@ -33,6 +41,21 @@ MAX_PCM_BYTES = int(os.environ.get("GW_MAX_PCM_BYTES", str(2 * 1024 * 1024)))
 HISTORY_TURNS = int(os.environ.get("HISTORY_TURNS", "3"))
 WS_TOKEN = os.environ.get("GW_TOKEN", "").strip()
 SERVICE = "robobuddy-gateway"
+
+
+# ---------------------------------------------------------------- device conn
+class DeviceConn:
+    """One WS connection's protocol state (doc/07 §5.1)."""
+
+    def __init__(self, conn):
+        self.conn = conn
+        self.device_id = "unknown"
+        self.proto = 1
+        self.bound = False
+        self.session: Session | None = None
+        self.hb_last = time.time()
+        self.quiet = False
+        self.bat: tuple | None = None   # (bat, vbus, at)
 
 
 # ---------------------------------------------------------------- registry
@@ -46,8 +69,7 @@ class DeviceRegistry:
     def __init__(self, cfg=None, db=None):
         self.cfg = cfg
         self.db = db
-        self.conns: dict[str, Any] = {}      # device_id -> DeviceConn
-        self.bat: dict[str, tuple] = {}      # device_id -> (bat, vbus, at)
+        self.conns: dict[str, DeviceConn] = {}   # device_id -> DeviceConn
         self.started_at = time.time()
 
     # -- state -----------------------------------------------------------
@@ -58,23 +80,42 @@ class DeviceRegistry:
     def online_devices(self) -> int:
         return len(self.conns)
 
-    def attach(self, conn) -> None:
-        did = conn.device_id
+    def attach(self, dc: DeviceConn) -> None:
+        did = dc.device_id
         old = self.conns.get(did)
-        self.conns[did] = conn
-        if old is not None and old is not conn:
+        self.conns[did] = dc
+        if old is not None and old is not dc:
             # one connection per device: newest wins (06 11.10)
             try:
-                asyncio.create_task(_close_quietly(old, code=4001))
+                asyncio.create_task(_close_quietly(old.conn, code=4001))
             except RuntimeError:  # no running loop (tests)
                 pass
 
-    def detach(self, conn) -> None:
-        if self.conns.get(conn.device_id) is conn:
-            self.conns.pop(conn.device_id, None)
+    def detach(self, dc: DeviceConn) -> None:
+        if self.conns.get(dc.device_id) is dc:
+            self.conns.pop(dc.device_id, None)
 
     def heartbeat(self, device_id: str, bat=None, vbus=None) -> None:
-        self.bat[device_id] = (bat, vbus, time.time())
+        dc = self.conns.get(device_id)
+        now = time.time()
+        if dc is not None:
+            dc.hb_last = now
+            dc.bat = (bat, vbus, now)
+
+    def bat_of(self, device_id: str) -> tuple | None:
+        """(bat, vbus, at) cached from the last hb, for the config page."""
+        dc = self.conns.get(device_id)
+        return dc.bat if dc is not None else None
+
+    def offline(self, device_id: str, now: float | None = None,
+                after_s: float = 90.0) -> bool:
+        """True when a v2 connection has gone silent past the heartbeat window."""
+        dc = self.conns.get(device_id)
+        if dc is None:
+            return False
+        if dc.proto < 2:
+            return False  # v1 firmware has no hb; never sweep it (compat)
+        return (now or time.time()) - dc.hb_last > after_s
 
     # -- metrics ---------------------------------------------------------
     def record_turn(self, rec: dict) -> None:
@@ -111,6 +152,7 @@ class WsServer:
         self.db = db
         self.cfg = cfg
         self._server = None
+        self._sweep_task: asyncio.Task | None = None
 
     # -- probes ----------------------------------------------------------
     async def process_request(self, conn, request):
@@ -153,14 +195,194 @@ class WsServer:
             "config_error": getattr(self.cfg, "last_error", None) if self.cfg else None,
         }
 
+    # -- send helpers ----------------------------------------------------
+    async def _send(self, conn, obj: dict) -> None:
+        await conn.send(json.dumps(obj, ensure_ascii=False))
+
+    def _snap(self):
+        if self.cfg is None or not self.cfg.loaded():
+            return None
+        return self.cfg.snap()
+
+    # -- hello -----------------------------------------------------------
+    def _hello_tx(self, conn, did: str, fw: str | None, proto: int,
+                  token: str | None, today: str) -> dict:
+        """All hello DB work in one DB-thread call. Returns state for the reply."""
+        dbmod.upsert_device(conn, did, fw=fw)
+        if proto < 2:
+            conn.commit()
+            dev = dbmod.get_device(conn, did)
+            return {"one": 1, "dev": dev, "bound": None, "prof": None, "greet": False}
+        binding = dbmod.verify_token(conn, did, token) if token else None
+        bound = binding is not None
+        dbmod.set_device_bound(conn, did, bound)
+        prof = dbmod.ensure_profile(conn, did)
+        snap = self._snap()
+        # 06 11.22: greet at most once per device per natural day
+        greet = dbmod.mark_greet_if_new_day(conn, did, today) if (snap and bound) else False
+        conn.commit()
+        dev = dbmod.get_device(conn, did)
+        return {"one": 1, "dev": dev, "bound": bound, "prof": prof, "greet": greet}
+
+    async def _on_hello(self, dc: DeviceConn, evt: dict) -> None:
+        conn = dc.conn
+        did = str(evt.get("device") or "unknown")[:64]
+        fw = str(evt.get("fw") or "")[:32] or None
+        proto = int(evt.get("proto") or 1)
+        token = evt.get("token")
+        if dc.device_id != did:
+            self.registry.detach(dc)  # re-hello on the same conn with a new id
+        dc.device_id = did
+        dc.proto = 2 if proto >= 2 else 1
+        dc.hb_last = time.time()
+
+        if self.db is None:
+            raise RuntimeError("db not wired")
+        snap = self._snap()
+        today = dbmod.today_shanghai()
+        st = await self.db.run(
+            lambda c: self._hello_tx(c, did, fw, proto, token, today)
+        )
+        dev = st["dev"]
+        sess = Session(conn, did, registry=self.registry, history_turns=HISTORY_TURNS)
+        dc.session = sess
+        self.registry.attach(dc)
+
+        if proto < 2:
+            # ---- v1 legacy branch: identical to P0 / gateway/server.py ----
+            dc.bound = None  # unknown for v1; voice path stays open (compat)
+            await sess.send_json({"type": "hello_ok", "session": sess.id, "proto": 1,
+                                  "history_turns": HISTORY_TURNS})
+            log.info("HELLO device=%s proto=%s remote=%s", did, evt.get("proto"),
+                     conn.remote_address)
+            return
+
+        # ---- v2 ----
+        dc.bound = bool(st["bound"])
+        prof = st["prof"]
+        greet_new = bool(st["greet"])
+        want = evt.get("cfg_ver")
+        cur_ver = int(dev["cfg_ver"])
+
+        cfg_wanted = True
+        try:
+            if want is not None and int(want) == cur_ver and not greet_new:
+                cfg_wanted = False
+        except (TypeError, ValueError):
+            cfg_wanted = True  # malformed cfg_ver -> full cfg (11.40)
+        if not dc.bound:
+            cfg_wanted = True  # unbound always gets the minimal cfg (doc 07 §5.2)
+
+        reply: dict[str, Any] = {
+            "type": "hello_ok", "session": sess.id, "proto": 2, "cfg_ver": cur_ver,
+        }
+        if cfg_wanted and snap is not None:
+            reply["cfg"] = build_device_cfg(snap, dev, prof, dc.bound,
+                                            include_greet=greet_new)
+        await sess.send_json(reply)
+
+        if not dc.bound:
+            ttl = int((snap.security if snap else {}).get("pair_code_ttl_s", 300))
+            k = await self.db.run(lambda c: self._issue_code_tx(c, did, ttl))
+            await sess.send_json({"type": "pair_code", "k": k})
+        log.info("HELLO device=%s proto=2 bound=%s cfg_ver=%d cfg=%s greet=%s remote=%s",
+                 did, dc.bound, cur_ver, cfg_wanted, greet_new, conn.remote_address)
+
+    def _issue_code_tx(self, conn, did: str, ttl: int) -> str:
+        k = issue_pair_code(conn, did, ttl)
+        conn.commit()
+        return k
+
+    # -- cfg_ack ---------------------------------------------------------
+    def _cfg_state_tx(self, conn, did: str) -> dict:
+        return {"dev": dbmod.get_device(conn, did),
+                "prof": dbmod.ensure_profile(conn, did)}
+
+    async def _on_cfg_ack(self, dc: DeviceConn, evt: dict) -> None:
+        if not dc.bound:
+            await self._send(dc.conn, {"type": "error", "code": "not_bound"})
+            return
+        st = await self.db.run(lambda c: self._cfg_state_tx(c, dc.device_id))
+        dev = st["dev"]
+        if dev is None:
+            return
+        cur = int(dev["cfg_ver"])
+        try:
+            acked = int(evt.get("cfg_ver"))
+        except (TypeError, ValueError):
+            acked = -1
+        if acked == cur:
+            log.info("cfg_ack device=%s cfg_ver=%d", dc.device_id, cur)
+            return
+        # mismatch -> idempotent re-push of the full cfg as a patch (07 §5.2)
+        await self._push_cfg_update(dc, cur, st["prof"])
+
+    # -- hb --------------------------------------------------------------
+    async def _on_hb(self, dc: DeviceConn, evt: dict) -> None:
+        bat = evt.get("bat")
+        vbus = evt.get("vbus")
+        self.registry.heartbeat(dc.device_id, bat, vbus)
+
+    # -- cfg push --------------------------------------------------------
+    def _patch_for(self, snap, prof: dict) -> dict:
+        """Full cfg_update patch (user block + system block) for a re-push."""
+        patch = build_profile_patch(snap, prof)
+        patch.update(build_system_patch(snap, prof.get("audience", "adult")))
+        return patch
+
+    async def _push_cfg_update(self, dc: DeviceConn, cfg_ver: int, prof: dict,
+                               *, system_only: bool = False) -> None:
+        snap = self._snap()
+        if snap is None:
+            return
+        patch = (build_system_patch(snap, prof.get("audience", "adult"))
+                 if system_only else self._patch_for(snap, prof))
+        try:
+            await self._send(dc.conn, {
+                "type": "cfg_update", "cfg_ver": int(cfg_ver), "patch": patch,
+            })
+        except Exception:  # noqa: BLE001 - conn may have just dropped
+            log.debug("cfg_update push failed dev=%s", dc.device_id)
+
+    async def broadcast_system_change(self, snap=None) -> int:
+        """System config changed (07 §4.2): cfg_ver += 1 for all, push to bound v2s.
+
+        The patch carries only the system-owned items (quiet_hours/greet/voices/
+        frame_map/default_asset_ver) -- device cfg_ver has already moved, so on
+        the next hello the device won't ask for a full cfg.
+        """
+        if self.db is None:
+            return 0
+        snap = snap or self._snap()
+        if snap is None:
+            return 0
+
+        def _bump(conn):
+            n = dbmod.bump_all_cfg_ver(conn)
+            conn.commit()
+            return n
+
+        affected = await self.db.run(_bump)
+        pushed = 0
+        for dc in list(self.registry.conns.values()):
+            if dc.proto < 2 or dc.bound is not True:
+                continue
+            st = await self.db.run(lambda c, d=dc.device_id: self._cfg_state_tx(c, d))
+            if st["dev"] is None:
+                continue
+            await self._push_cfg_update(dc, st["dev"]["cfg_ver"], st["prof"], system_only=True)
+            pushed += 1
+        log.info("system config change: cfg_ver+1 on %d devices, cfg_update pushed to %d online",
+                 affected, pushed)
+        return pushed
+
     # -- handler ---------------------------------------------------------
     async def handler(self, conn):
         metrics.STATS["connections"] += 1
-        conn.device_id = "unknown"
+        dc = DeviceConn(conn)
         sr = 16000
         buf = bytearray()
         t_start = 0.0
-        sess: Session | None = None
         try:
             async for msg in conn:
                 if isinstance(msg, bytes):
@@ -173,37 +395,45 @@ class WsServer:
                 try:
                     evt = json.loads(msg)
                 except Exception:
-                    await conn.send(json.dumps({"type": "error", "code": "bad_json"}))
+                    await self._send(conn, {"type": "error", "code": "bad_json"})
                     continue
-                t = evt.get("type") if isinstance(evt, dict) else None
+                if not isinstance(evt, dict):
+                    await self._send(conn, {"type": "error", "code": "bad_json"})
+                    continue
+                t = evt.get("type")
                 if t == "hello":
-                    did = str(evt.get("device") or "unknown")[:64]
-                    conn.device_id = did
-                    sess = Session(conn, did, registry=self.registry,
-                                   history_turns=HISTORY_TURNS)
-                    self.registry.attach(conn)
-                    await sess.send_json({"type": "hello_ok", "session": sess.id, "proto": 1,
-                                          "history_turns": HISTORY_TURNS})
-                    log.info("HELLO device=%s proto=%s remote=%s", did, evt.get("proto"),
-                             conn.remote_address)
+                    await self._on_hello(dc, evt)
+                elif t == "cfg_ack":
+                    await self._on_cfg_ack(dc, evt)
+                elif t == "hb":
+                    await self._on_hb(dc, evt)
+                elif t == "ping":
+                    await self._send(conn, {"type": "pong", "ts": int(time.time() * 1000)})
                 elif t == "start":
-                    if sess is None:
-                        sess = Session(conn, conn.device_id, registry=self.registry,
-                                       history_turns=HISTORY_TURNS)
+                    if dc.proto >= 2 and not dc.bound:
+                        await self._send(conn, {"type": "error", "code": "not_bound"})
+                        continue
+                    if dc.session is None:
+                        dc.session = Session(conn, dc.device_id, registry=self.registry,
+                                             history_turns=HISTORY_TURNS)
                     sr = int(evt.get("sr") or 16000)
                     buf.clear()
                     t_start = time.monotonic()
-                    await sess.handle_start()
-                    await sess.send_json({"type": "started"})
+                    await dc.session.handle_start()
+                    await dc.session.send_json({"type": "started"})
                 elif t == "stop":
-                    if sess is None:
-                        sess = Session(conn, conn.device_id, registry=self.registry,
-                                       history_turns=HISTORY_TURNS)
+                    if dc.proto >= 2 and not dc.bound:
+                        await self._send(conn, {"type": "error", "code": "not_bound"})
+                        continue
+                    if dc.session is None:
+                        dc.session = Session(conn, dc.device_id, registry=self.registry,
+                                             history_turns=HISTORY_TURNS)
                     pcm = bytes(buf)
                     buf.clear()
                     if not pcm:
-                        await sess.send_json({"type": "error", "code": "empty"})
+                        await dc.session.send_json({"type": "error", "code": "empty"})
                         continue
+                    sess = dc.session
 
                     async def _run(s=sess, p=pcm, ts=t_start, rate=sr):
                         await s.handle_stop(p, ts, rate)
@@ -215,22 +445,49 @@ class WsServer:
                     sess.aborting = False
                     sess.turn_task = asyncio.create_task(_run())
                 elif t == "abort":
-                    if sess:
-                        sess.aborting = True
-                        if sess.turn_task and not sess.turn_task.done():
-                            sess.turn_task.cancel()
-                    await conn.send(json.dumps({"type": "aborted"}))
-                elif t == "ping":
-                    await conn.send(json.dumps({"type": "pong", "ts": int(time.time() * 1000)}))
+                    if dc.session:
+                        dc.session.aborting = True
+                        if dc.session.turn_task and not dc.session.turn_task.done():
+                            dc.session.turn_task.cancel()
+                    await self._send(conn, {"type": "aborted"})
                 else:
-                    await conn.send(json.dumps({"type": "error", "code": "unknown_type", "msg": t}))
+                    log.debug("unknown message type dev=%s type=%s", dc.device_id, t)
+                    await self._send(conn, {"type": "error", "code": "unknown_type", "msg": t})
         except Exception as e:  # noqa: BLE001 - connection errors are normal
             log.info("conn closed: %s", e)
         finally:
-            if sess and sess.turn_task and not sess.turn_task.done():
-                sess.aborting = True
-                sess.turn_task.cancel()
-            self.registry.detach(conn)
+            if dc.session and dc.session.turn_task and not dc.session.turn_task.done():
+                dc.session.aborting = True
+                dc.session.turn_task.cancel()
+            self.registry.detach(dc)
+
+    # -- heartbeat sweeper ------------------------------------------------
+    def _offline_after(self) -> float:
+        snap = self._snap()
+        return float((snap.security if snap else {}).get("offline_after_s", 90))
+
+    async def sweep_once(self, now: float | None = None) -> int:
+        """Close v2 connections silent past offline_after_s; returns count."""
+        after = self._offline_after()
+        now = now if now is not None else time.time()
+        closed = 0
+        for dc in list(self.registry.conns.values()):
+            if dc.proto < 2:
+                continue
+            if now - dc.hb_last > after:
+                log.info("hb timeout dev=%s silent=%.0fs", dc.device_id, now - dc.hb_last)
+                self.registry.detach(dc)
+                await _close_quietly(dc.conn, code=4002)
+                closed += 1
+        return closed
+
+    async def _sweeper(self) -> None:
+        while True:
+            await asyncio.sleep(10)
+            try:
+                await self.sweep_once()
+            except Exception:  # noqa: BLE001
+                log.exception("heartbeat sweeper failed")
 
     # -- lifecycle -------------------------------------------------------
     async def start(self) -> None:
@@ -239,9 +496,13 @@ class WsServer:
             process_request=self.process_request,
             ping_interval=20, ping_timeout=20, max_size=1 << 20,
         )
+        self._sweep_task = asyncio.create_task(self._sweeper())
         log.info("ws server listening on %s:%d", self.host, self.port)
 
     async def stop(self) -> None:
+        if self._sweep_task is not None:
+            self._sweep_task.cancel()
+            self._sweep_task = None
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()

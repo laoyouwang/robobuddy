@@ -7,6 +7,7 @@ never blocked (doc/07 §3.1).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import sqlite3
 import time
@@ -178,3 +179,41 @@ def bump_cfg_ver(conn: sqlite3.Connection, device_id: str) -> int:
     conn.execute("UPDATE devices SET cfg_ver=cfg_ver+1 WHERE device_id=?", (device_id,))
     r = conn.execute("SELECT cfg_ver FROM devices WHERE device_id=?", (device_id,)).fetchone()
     return int(r[0]) if r else 0
+
+
+def bump_all_cfg_ver(conn: sqlite3.Connection) -> int:
+    """System config changed -> cfg_ver += 1 for every device. Returns affected rows."""
+    cur = conn.execute("UPDATE devices SET cfg_ver=cfg_ver+1")
+    return cur.rowcount
+
+
+def token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def verify_token(conn: sqlite3.Connection, device_id: str, token: str | None) -> dict | None:
+    """Return the active binding if `token` matches its hash, else None (06 11.14)."""
+    if not token:
+        return None
+    r = conn.execute(
+        "SELECT * FROM bindings WHERE device_id=? AND status='active' AND token_hash=?",
+        (device_id, token_hash(token)),
+    ).fetchone()
+    return row_to_dict(r)
+
+
+def set_device_bound(conn: sqlite3.Connection, device_id: str, bound: bool) -> None:
+    """Flip devices.state per the token check (only token-proven devices are 'bound')."""
+    conn.execute(
+        "UPDATE devices SET state=? WHERE device_id=?",
+        ("bound" if bound else "unbound", device_id),
+    )
+
+
+def mark_greet_if_new_day(conn: sqlite3.Connection, device_id: str, day: str) -> bool:
+    """Claim today's greet slot. True = caller should speak the greet (once per day)."""
+    cur = conn.execute(
+        "UPDATE devices SET greet_day=? WHERE device_id=? AND (greet_day IS NULL OR greet_day != ?)",
+        (day, device_id, day),
+    )
+    return cur.rowcount > 0

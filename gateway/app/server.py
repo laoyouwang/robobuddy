@@ -144,6 +144,19 @@ async def main() -> None:
 
     ws = WsServer(GW_HOST, GW_PORT, registry=registry, db=db, cfg=cfg)
     await ws.start()
+    _bg_tasks: set[asyncio.Task] = set()
+
+    # system config bumped -> cfg_ver += 1 for all devices + cfg_update broadcast
+    # (doc/07 §4.2); scheduled on the loop because ConfigManager callbacks are sync.
+    def _on_system_change(snap):
+        try:
+            task = asyncio.create_task(ws.broadcast_system_change(snap))
+            _bg_tasks.add(task)
+            task.add_done_callback(_bg_tasks.discard)
+        except RuntimeError:  # no loop (tests); harmless
+            pass
+
+    cfg.on_system_change.append(_on_system_change)
 
     api_app = build_api_app(ctx)
     runner = web.AppRunner(api_app, access_log=None)
@@ -156,6 +169,9 @@ async def main() -> None:
 
     log.info("gateway ready: ws=%s:%d api=%s:%d db=%s config=%s",
              GW_HOST, GW_PORT, API_HOST, API_PORT, DB_PATH, CONFIG_PATH)
+    snap = cfg.snap()
+    log.info("protocol: v1 legacy (proto=1) + v2 cfg (proto=2, cfg_ver=%s, config_version=%s)",
+             "devices.cfg_ver", snap.config_version)
 
     try:
         await stop.wait()
