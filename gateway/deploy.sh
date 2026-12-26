@@ -22,8 +22,13 @@ rsync -az --delete --exclude '__pycache__/' \
   "${HERE}/app/lexicon_crisis_teen.json" "${HERE}/app/lexicon_highrisk.json" \
   "${HOST}:${REMOTE}/config/"
 
-echo "==> 3/4 sync launch scripts + requirements"
+echo "==> 3/4 sync launch scripts + requirements + web static page"
 rsync -az "${HERE}/requirements.txt" "${HOST}:${REMOTE}/app/requirements.txt"
+if [ -d "${HERE}/web" ]; then
+  ssh "$HOST" "mkdir -p '${REMOTE}/web'"
+  rsync -az --delete "${HERE}/web/" "${HOST}:${REMOTE}/web/"
+  ssh "$HOST" "chown -R root:root '${REMOTE}/web' && chmod -R a+rX '${REMOTE}/web'"
+fi
 ssh "$HOST" "chmod +x '${REMOTE}/run.sh'"
 
 if [ "$RESTART" = "1" ]; then

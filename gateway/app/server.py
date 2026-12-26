@@ -33,7 +33,9 @@ if __package__ in (None, ""):
         sys.path.insert(0, str(_pkg.parent))
         __package__ = _pkg.name
 
+from . import http_api  # noqa: E402
 from . import metrics  # noqa: E402
+from . import pairing  # noqa: E402
 from .config import ConfigManager, DEFAULT_CONFIG_PATH  # noqa: E402
 from .db import DB  # noqa: E402
 from .ws import DeviceRegistry, WsServer  # noqa: E402
@@ -68,29 +70,8 @@ def setup_logging() -> None:
 
 # ---------------------------------------------------------------- http api
 def build_api_app(ctx: dict) -> web.Application:
-    """aiohttp app on 8788. P0 has only health/ready; P2 adds /api/*."""
-    app = web.Application()
-
-    async def health(request: web.Request) -> web.Response:
-        db_ok = False
-        db: DB = ctx["db"]
-        try:
-            db_ok = await db.run(lambda c: c.execute("SELECT 1").fetchone()[0] == 1)
-        except Exception:  # noqa: BLE001
-            db_ok = False
-        return web.json_response({
-            "ok": True, "service": "robobuddy-gateway", "api": True,
-            "uptime_s": round(time.time() - ctx["started_at"]),
-            "db_ok": db_ok, "online_devices": ctx["registry"].online_devices,
-        })
-
-    async def not_found(request: web.Request) -> web.Response:
-        return web.json_response({"error": "not_found"}, status=404)
-
-    app.router.add_get("/health", health)
-    app.router.add_route("*", "/{tail:.*}", not_found)
-    app["ctx"] = ctx
-    return app
+    """aiohttp app on 8788: /health + /api/* (doc/07 §8.2, P2)."""
+    return http_api.build_api_app(ctx)
 
 
 # ---------------------------------------------------------------- lifetimes
@@ -158,6 +139,7 @@ async def main() -> None:
 
     cfg.on_system_change.append(_on_system_change)
 
+    ctx["ws"] = ws
     api_app = build_api_app(ctx)
     runner = web.AppRunner(api_app, access_log=None)
     await runner.setup()
@@ -166,6 +148,19 @@ async def main() -> None:
     log.info("api listening on %s:%d", API_HOST, API_PORT)
 
     watch_task = asyncio.create_task(_config_watch(cfg, stop))
+
+    async def _housekeeping() -> None:
+        """Hourly: drop expired pair codes / web sessions (doc/07 §3.3)."""
+        while True:
+            await asyncio.sleep(3600)
+            try:
+                n = await db.run(lambda c: pairing.purge_expired(c))
+                if n["pair_codes"] or n["web_sessions"]:
+                    log.info("housekeeping purged %s", n)
+            except Exception:  # noqa: BLE001
+                log.exception("housekeeping failed")
+
+    hk_task = asyncio.create_task(_housekeeping())
 
     log.info("gateway ready: ws=%s:%d api=%s:%d db=%s config=%s",
              GW_HOST, GW_PORT, API_HOST, API_PORT, DB_PATH, CONFIG_PATH)
@@ -178,6 +173,7 @@ async def main() -> None:
     finally:
         log.info("shutting down")
         watch_task.cancel()
+        hk_task.cancel()
         await ws.stop()
         await runner.cleanup()
         db.close()

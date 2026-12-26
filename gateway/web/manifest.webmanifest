@@ -1,0 +1,9 @@
+{
+  "name": "RoboBuddy 小机器人",
+  "short_name": "RoboBuddy",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#fff8f0",
+  "theme_color": "#ff8a3d",
+  "icons": [{"src": "/static/favicon.svg", "sizes": "any", "type": "image/svg+xml"}]
+}

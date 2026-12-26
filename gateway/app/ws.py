@@ -344,6 +344,67 @@ class WsServer:
         except Exception:  # noqa: BLE001 - conn may have just dropped
             log.debug("cfg_update push failed dev=%s", dc.device_id)
 
+    # -- config-page notifications (P2, doc/07 §8.1) ----------------------
+    def _cb_state_tx(self, conn, did: str) -> dict:
+        return {"dev": dbmod.get_device(conn, did),
+                "prof": dbmod.ensure_profile(conn, did)}
+
+    async def push_cfg_full(self, device_id: str) -> bool:
+        """Push the full cfg as a cfg_update patch to a bound online v2 device."""
+        dc = self.registry.conns.get(device_id)
+        if dc is None or dc.proto < 2 or dc.bound is not True or self.db is None:
+            return False
+        st = await self.db.run(lambda c: self._cb_state_tx(c, device_id))
+        if st["dev"] is None:
+            return False
+        await self._push_cfg_update(dc, st["dev"]["cfg_ver"], st["prof"])
+        return True
+
+    async def notify_bound(self, device_id: str, token: str) -> bool:
+        """Pairing claim succeeded (07 §8.1): bind_ok{token} + full cfg_update.
+
+        The device just proved it is the screen holder via the pair code, so
+        the live connection is promoted to bound (token is now in its NVS).
+        """
+        dc = self.registry.conns.get(device_id)
+        if dc is None or dc.proto < 2:
+            return False
+        try:
+            await self._send(dc.conn, {"type": "bind_ok", "token": token})
+        except Exception:  # noqa: BLE001 - conn may have just dropped
+            log.debug("bind_ok push failed dev=%s", device_id)
+            return False
+        dc.bound = True
+        await self.push_cfg_full(device_id)
+        log.info("bind_ok pushed dev=%s", device_id)
+        return True
+
+    async def notify_unbind(self, device_id: str) -> bool:
+        """Config-page unbind: tell the device to wipe its NVS token (06 11.25)."""
+        dc = self.registry.conns.get(device_id)
+        if dc is None or dc.proto < 2:
+            return False
+        dc.bound = False
+        try:
+            await self._send(dc.conn, {"type": "unbind"})
+        except Exception:  # noqa: BLE001
+            return False
+        log.info("unbind pushed dev=%s", device_id)
+        return True
+
+    async def notify_show_qr(self, device_id: str, k: str) -> bool:
+        """Config-page 're-show QR': show_qr + fresh pair_code (06 11.21)."""
+        dc = self.registry.conns.get(device_id)
+        if dc is None or dc.proto < 2:
+            return False
+        try:
+            await self._send(dc.conn, {"type": "show_qr"})
+            await self._send(dc.conn, {"type": "pair_code", "k": k})
+        except Exception:  # noqa: BLE001
+            return False
+        log.info("show_qr pushed dev=%s", device_id)
+        return True
+
     async def broadcast_system_change(self, snap=None) -> int:
         """System config changed (07 §4.2): cfg_ver += 1 for all, push to bound v2s.
 
