@@ -34,6 +34,7 @@ if __package__ in (None, ""):
         __package__ = _pkg.name
 
 from . import http_api  # noqa: E402
+from . import memory  # noqa: E402
 from . import metrics  # noqa: E402
 from . import pairing  # noqa: E402
 from .config import ConfigManager, DEFAULT_CONFIG_PATH  # noqa: E402
@@ -150,7 +151,7 @@ async def main() -> None:
     watch_task = asyncio.create_task(_config_watch(cfg, stop))
 
     async def _housekeeping() -> None:
-        """Hourly: drop expired pair codes / web sessions (doc/07 §3.3)."""
+        """Hourly: drop expired pair codes / web sessions + memory decay (doc/07 §3.3)."""
         while True:
             await asyncio.sleep(3600)
             try:
@@ -158,7 +159,15 @@ async def main() -> None:
                 if n["pair_codes"] or n["web_sessions"]:
                     log.info("housekeeping purged %s", n)
             except Exception:  # noqa: BLE001
-                log.exception("housekeeping failed")
+                log.exception("housekeeping purge failed")
+            try:
+                if cfg.loaded():
+                    snap_now = cfg.snap()
+                    dm = await db.run(lambda c: memory.decay(c, snap_now))
+                    if dm["decayed"] or dm["archived"]:
+                        log.info("memory decay: %s", dm)
+            except Exception:  # noqa: BLE001
+                log.exception("memory decay failed")
 
     hk_task = asyncio.create_task(_housekeeping())
 
@@ -174,6 +183,10 @@ async def main() -> None:
         log.info("shutting down")
         watch_task.cancel()
         hk_task.cancel()
+        try:
+            await memory.wait_idle(timeout=2.0)  # let in-flight extractions finish
+        except Exception:  # noqa: BLE001
+            pass
         await ws.stop()
         await runner.cleanup()
         db.close()

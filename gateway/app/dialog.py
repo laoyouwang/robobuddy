@@ -1,9 +1,22 @@
-"""Upstream calls + voice turn pipeline (ported from gateway/server.py v1).
+"""Upstream calls + voice turn pipeline (doc/07 §5.3, 06 §3 / §4 / §11.30 / §11.5).
 
-P0: keeps the v1 voice path byte-for-byte compatible:
-  trim_silence -> audio_chat (ASR + reply) -> tts_stream -> binary PCM frames.
-P1+ will add emotion parsing / quiet hours / crisis channels / memory hooks
-(see doc/07 §5.3), wired in via `dialog.on_stop` hooks.
+Turn pipeline in `Session.handle_stop`:
+  1. quiet_hours re-check (gateway fallback, 06 11.30): inside a hard segment
+     -> error{code:"quiet_hard"} and return (no LLM, no memory, no crisis row)
+  2. trim_silence + audio_chat: ASR + persona reply + emotion in one call
+     (prompt assembled by persona.py; JSON parse failure degrades to plain text)
+  3. crisis double channel (06 11.17):
+       a) lexicon hit (teen list for primary/middle) -> forced script
+       b) else llm_tag_fallback and emotion == 'crisis' -> fixed script too
+     hit -> crisis_events row + notifier placeholder; no memory extraction
+  4. emotion -> sad/anxious streak >= 2 -> care mode next turn (PS-02)
+  4.5 Y-04 usage (teen only): continuous >= y_04_minutes soft reminder;
+      daily usage >= y_04_daily_minutes -> shorter replies instruction
+  5. TTS stream with the profile's voice (fallback: default voice)
+  6. post-turn: if not crisis -> memory.schedule_extract (fire-and-forget, 11.34)
+     remind segment -> remind_line appended to reply
+
+v1 voice protocol stays byte-for-byte compatible (asr/reply/tts_start/tts_end).
 """
 from __future__ import annotations
 
@@ -19,6 +32,14 @@ import uuid
 import wave
 
 import aiohttp
+
+from . import db as dbmod
+from . import lexicon as lexmod
+from . import memory as memmod
+from . import metrics
+from . import notifier
+from . import persona as personamod
+from .config import EMOTIONS, quiet_state
 
 log = logging.getLogger("gateway.dialog")
 
@@ -42,7 +63,7 @@ TTS_GAIN_HINT = float(env("TTS_GAIN_HINT", "1.9"))
 SILENCE_RMS = int(env("TRIM_SIL_RMS", "600"))
 TRIM_KEEP_MS = int(env("TRIM_KEEP_MS", "200"))
 
-# v1 default prompt (kept for the v1 path until persona.build_prompt replaces it)
+# v1 default prompt (fallback when persona/config is unavailable, e.g. tests)
 SYS_PROMPT_DEFAULT = (
     "你是小泰迪，是用户身边一个温暖的陪伴小伙伴。像亲近的朋友一样自然聊天，"
     "语气温和、真诚、口语化，可以有一点小俏皮。每次回复不超过两句话，简短自然，方便语音播报。"
@@ -51,11 +72,10 @@ SYS_PROMPT_DEFAULT = (
     "你没有联网查询、查天气、定闹钟、放音乐等能力，遇到这类问题不要假装能做到，"
     "可以坦然说不知道，或者给一点一般性的建议。"
 )
-AUD_INSTR = (
-    '音频里是用户对你说的话。请以小泰迪（陪伴小伙伴）的身份，用自然温和的语气回复用户。'
-    '只输出一个 JSON 对象，'
-    '格式：{"heard":"音频里用户说的原话","reply":"你的回复"}，不要输出其他任何文字。'
-)
+AUD_INSTR = personamod.REPLY_JSON_INSTR
+
+# Y-04 soft reminder text (06 11.5)
+SOFT_REMIND_TEXT = "已经聊了一会儿啦，休息一下眼睛吧。"
 
 
 # ---------------------------------------------------------------- audio utils
@@ -102,9 +122,38 @@ def trim_silence(pcm: bytes, sr: int = 16000, block_ms: int = 100,
 
 
 # ---------------------------------------------------------------- upstream calls
+def _parse_chat_content(content: str) -> tuple[str, str, str]:
+    """Extract (heard, reply, emotion) from the LLM content.
+
+    Non-JSON / missing fields -> plain-text fallback with emotion='neutral'
+    (doc/07 §5.3 step 2, never breaks the turn).
+    """
+    text = (content or "").replace("```json", "").replace("```", "").strip()
+    obj = None
+    s, e = text.find("{"), text.rfind("}")
+    if s >= 0 and e > s:
+        try:
+            parsed = json.loads(text[s:e + 1])
+            if isinstance(parsed, dict):
+                obj = parsed
+        except json.JSONDecodeError:
+            obj = None
+    if obj is not None and str(obj.get("reply") or "").strip():
+        heard = str(obj.get("heard") or "?").strip() or "?"
+        reply = str(obj.get("reply") or "").strip()
+        emo = str(obj.get("emotion") or "neutral").strip().lower()
+        if emo not in EMOTIONS:
+            emo = "neutral"
+        return heard, reply, emo
+    if text and obj is None:
+        # plain text fallback: use the whole content as the reply
+        return "?", text[:500], "neutral"
+    raise RuntimeError(f"ark content has no reply: {text[:200]}")
+
+
 async def audio_chat(session: aiohttp.ClientSession, pcm: bytes, history: list[dict],
-                     sr: int = 16000, system_prompt: str | None = None) -> tuple[str, str, float]:
-    """One chat-completions call: ASR + persona reply -> (heard, reply, ms)."""
+                     sr: int = 16000, system_prompt: str | None = None) -> tuple[str, str, str, float]:
+    """One chat-completions call: ASR + persona reply + emotion -> (heard, reply, emotion, ms)."""
     wav = pcm_to_wav(pcm, sr)
     b64 = base64.b64encode(wav).decode()
     msgs: list[dict] = [{"role": "system", "content": system_prompt or SYS_PROMPT_DEFAULT}]
@@ -135,17 +184,10 @@ async def audio_chat(session: aiohttp.ClientSession, pcm: bytes, history: list[d
         raise RuntimeError(f"ark http {status}: {body[:300]}")
     resp = json.loads(body)
     content = (resp.get("choices") or [{}])[0].get("message", {}).get("content") or ""
-    content = content.replace("```json", "").replace("```", "").strip()
-    s = content.find("{")
-    e = content.rfind("}")
-    if s < 0 or e <= s:
-        raise RuntimeError(f"ark content not json: {content[:200]}")
-    obj = json.loads(content[s:e + 1])
-    heard = str(obj.get("heard") or "?").strip()
-    reply = str(obj.get("reply") or "").strip()
+    heard, reply, emotion = _parse_chat_content(content)
     if not reply:
         raise RuntimeError(f"ark empty reply: {content[:200]}")
-    return heard, reply, ms
+    return heard, reply, emotion, ms
 
 
 async def tts_stream(session: aiohttp.ClientSession, text: str, speaker: str | None = None):
@@ -188,10 +230,10 @@ async def tts_stream(session: aiohttp.ClientSession, text: str, speaker: str | N
 
 # ---------------------------------------------------------------- turn session
 class Session:
-    """Per-connection voice session (v1 history/turn_task, extended in P1+)."""
+    """Per-connection voice session (v1 history/turn_task + P3 dialog pipeline)."""
 
-    def __init__(self, conn, device: str, *, registry=None, dialog_ctx=None,
-                 history_turns: int = 3):
+    def __init__(self, conn, device: str, *, registry=None, cfg=None, db=None,
+                 history_turns: int = 3, now_fn=None):
         self.conn = conn
         self.device = device
         self.id = uuid.uuid4().hex[:8]
@@ -201,7 +243,37 @@ class Session:
         self.aborting = False
         self.history_turns = history_turns
         self.registry = registry
-        self.dialog_ctx = dialog_ctx  # P1+: persona/memory hooks
+        self.dialog_ctx = None
+        self._cfg = cfg if cfg is not None else getattr(registry, "cfg", None)
+        self._db = db if db is not None else getattr(registry, "db", None)
+        self._now_fn = now_fn  # tests override the Shanghai clock
+
+    # -- wiring helpers ---------------------------------------------------
+    @property
+    def cfg(self):
+        return self._cfg
+
+    @property
+    def db(self):
+        return self._db
+
+    def _snap(self):
+        cfg = self.cfg
+        if cfg is None or not cfg.loaded():
+            return None
+        return cfg.snap()
+
+    def _now(self):
+        if self._now_fn is not None:
+            return self._now_fn()
+        return dbmod.now_shanghai()
+
+    def _runtime(self) -> dict:
+        """Per-device in-memory turn state (streaks / Y-04 continuous timer)."""
+        reg = self.registry
+        if reg is not None and hasattr(reg, "runtime_of"):
+            return reg.runtime_of(self.device)
+        return _fallback_runtime(self.device)
 
     async def send_json(self, obj: dict) -> None:
         await self.conn.send(json.dumps(obj, ensure_ascii=False))
@@ -217,15 +289,65 @@ class Session:
         if self.registry is not None:
             self.registry.record_turn(rec)
         else:
-            from .metrics import record_turn
+            metrics.record_turn(rec)
 
-            record_turn(rec)
+    # -- DB helpers (run on the single DB thread) -------------------------
+    def _load_turn_ctx(self, conn, did: str, day: str) -> dict:
+        dev = dbmod.get_device(conn, did)
+        prof = dbmod.ensure_profile(conn, did)
+        rows = memmod.active_rows(conn, did)
+        usage = dbmod.get_usage(conn, did, day)
+        return {"dev": dev, "prof": prof, "rows": rows, "usage": usage}
 
+    def _add_usage(self, conn, did: str, day: str, seconds: int) -> int:
+        return dbmod.add_usage(conn, did, day, seconds)
+
+    def _save_crisis(self, conn, did: str, channel: str, snippet: str, emotion: str) -> int:
+        cur = conn.execute(
+            "INSERT INTO crisis_events(device_id, channel, snippet, emotion, created_at)"
+            " VALUES(?,?,?,?,?)",
+            (did, channel, snippet[:80], emotion, dbmod.now_utc()),
+        )
+        conn.commit()
+        return int(cur.lastrowid)
+
+    # -- turn -----------------------------------------------------------------
     async def handle_stop(self, pcm: bytes, t_start: float, sr: int):
         self.turn_id += 1
         turn = self.turn_id
         t0 = time.monotonic()
         raw_bytes = len(pcm)
+        snap = self._snap()
+        db = self.db
+        did = self.device
+
+        # ---- 1) quiet hours re-check (gateway fallback, 06 11.30) ----------
+        prof = None
+        rows: list[dict] = []
+        usage_today = 0
+        if snap is not None and db is not None:
+            now_sh = self._now()
+            day = now_sh.strftime("%Y-%m-%d")
+            ctx = await db.run(lambda c: self._load_turn_ctx(c, did, day))
+            prof = ctx["prof"]
+            rows = ctx["rows"]
+            usage_today = ctx["usage"]
+            audience = str(prof.get("audience") or "adult")
+            seg_mode, qh = quiet_state(snap.quiet_hours_for(audience), now_sh)
+            if seg_mode == "hard":
+                hint = qh.get("hint") or "该睡觉啦"
+                log.info("turn quiet_hard dev=%s audience=%s", did, audience)
+                await self.send_json({"type": "error", "code": "quiet_hard",
+                                      "msg": hint, "text": hint})
+                return
+        else:
+            audience = "adult"
+            seg_mode = None
+            qh = {}
+
+        policy = (snap.audience_policy(audience) if snap is not None else {}) or {}
+        teen = bool(policy.get("teen"))
+        rt = self._runtime()
 
         async with aiohttp.ClientSession() as http:
             trimmed = trim_silence(pcm, sr)
@@ -235,8 +357,24 @@ class Session:
                                       "msg": f"audio too short: {len(trimmed)}B"})
                 return
 
+            # ---- prompt: persona layers + recalled memory + care/short -----
+            care_mode = int(rt.get("stress", 0)) >= 2
+            short_mode = False
+            if teen:
+                daily_cap = int(policy.get("y_04_daily_minutes", 120)) * 60
+                short_mode = usage_today >= daily_cap
+            query = self.history[-1]["heard"] if self.history else ""
+            mems = memmod.recall(rows, snap, query=query) if snap is not None else []
+            system_prompt = None
+            if snap is not None and prof is not None:
+                system_prompt = personamod.assemble_prompt(
+                    snap, prof, mems, care_mode=care_mode, short_mode=short_mode,
+                    audience=audience,
+                )
+
             try:
-                heard, reply, llm_ms = await audio_chat(http, trimmed, self.history, sr)
+                heard, reply, emotion, llm_ms = await audio_chat(
+                    http, trimmed, self.history, sr, system_prompt=system_prompt)
             except Exception as e:
                 self._error("llm_failed", e)
                 log.exception("turn %s audio_chat failed", turn)
@@ -244,13 +382,64 @@ class Session:
                 return
             t_llm = (time.monotonic() - t0) * 1000
 
+            # ---- 2) crisis double channel (06 11.17) -----------------------
+            crisis = False
+            crisis_channel = ""
+            if snap is not None:
+                scripts = (snap.crisis or {}).get("scripts") or {}
+                term = lexmod.first_hit(heard, lexmod.crisis_terms(self.cfg, snap, audience))
+                if term is not None:
+                    crisis, crisis_channel = True, "lexicon"
+                elif (snap.crisis or {}).get("llm_tag_fallback", True) and emotion == "crisis":
+                    crisis, crisis_channel = True, "llm_tag"
+                if crisis:
+                    reply = scripts.get("teen" if teen else "default") or scripts.get("default") or reply
+
+            # ---- 3) emotion -> care streak (PS-02) -------------------------
+            if emotion in ("sad", "anxious"):
+                rt["stress"] = int(rt.get("stress", 0)) + 1
+            else:
+                rt["stress"] = 0
+
+            # ---- 4) Y-04 usage & soft reminder (teen only) -----------------
+            now_mono = time.monotonic()
+            soft_remind = False
+            if teen and not crisis:
+                cont_start = rt.get("cont_start")
+                last_turn = rt.get("last_turn")
+                if cont_start is None or last_turn is None or now_mono - last_turn > 600:
+                    cont_start = now_mono
+                    rt["cont_reminded"] = False
+                cont = now_mono - cont_start
+                cont_limit = int(policy.get("y_04_minutes", 30)) * 60
+                if cont >= cont_limit and not rt.get("cont_reminded"):
+                    rt["cont_reminded"] = True
+                    soft_remind = True
+                rt["cont_start"] = cont_start
+                rt["last_turn"] = now_mono
+
+            # ---- reply decorations (remind segment / soft reminder) --------
+            if not crisis:
+                if seg_mode == "remind":
+                    rl = (qh.get("remind_line") or "").strip()
+                    if rl:
+                        reply = f"{reply} {rl}"
+                if soft_remind:
+                    reply = f"{reply} {SOFT_REMIND_TEXT}"
+
             self.history.append({"heard": heard, "reply": reply})
             if len(self.history) > self.history_turns:
                 self.history = self.history[-self.history_turns:]
 
             await self.send_json({"type": "asr", "heard": heard})
-            await self.send_json({"type": "reply", "text": reply})
+            await self.send_json({"type": "reply", "text": reply, "emotion": emotion})
 
+            # ---- 5) TTS with the profile voice ------------------------------
+            speaker = None
+            if snap is not None and prof is not None:
+                v = prof.get("voice")
+                if v and snap.voice_by_id(v):
+                    speaker = v
             t_tts0 = time.monotonic()
             first_ms = None
             total = 0
@@ -259,7 +448,7 @@ class Session:
                     "type": "tts_start", "sr": sr, "fmt": "s16le",
                     "gain": TTS_GAIN_HINT, "turn": turn,
                 })
-                async for chunk in tts_stream(http, reply):
+                async for chunk in tts_stream(http, reply, speaker=speaker):
                     if self.aborting:
                         break
                     if first_ms is None:
@@ -273,11 +462,30 @@ class Session:
                 await self.send_json({"type": "error", "code": "tts_failed", "msg": str(e)[:200]})
                 return
 
+            # ---- 6) post-turn bookkeeping (DB + memory extraction) ----------
+            if db is not None:
+                try:
+                    if crisis:
+                        eid = await db.run(lambda c: self._save_crisis(
+                            c, did, crisis_channel, heard, emotion))
+                        notifier.enqueue(did, eid, crisis_channel)
+                    if teen and not crisis:
+                        dur = int(max(0.0, min(300.0, now_mono - t_start))) if t_start > 0 else 0
+                        await db.run(lambda c: self._add_usage(
+                            c, did, self._now().strftime("%Y-%m-%d"), dur))
+                    if not crisis:
+                        memmod.schedule_extract(
+                            db=db, cfg=self.cfg, device_id=did, heard=heard,
+                            reply=reply, emotion=emotion, audience=audience,
+                        )
+                except Exception:  # noqa: BLE001 - bookkeeping must never fail a turn
+                    log.exception("turn %s post-turn bookkeeping failed", turn)
+
             wall = (time.monotonic() - t0) * 1000
             t_tts = (time.monotonic() - t_tts0) * 1000
             rec = {
                 "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-                "device": self.device, "turn": turn,
+                "device": did, "turn": turn,
                 "recv_ms": round((t0 - t_start) * 1000),
                 "recv_bytes": raw_bytes,
                 "trim_bytes": len(trimmed),
@@ -287,18 +495,40 @@ class Session:
                 "tts_total_ms": round(t_tts),
                 "tts_bytes": total,
                 "wall_ms": round(wall),
-                "heard": heard, "reply": reply,
+                "emotion": emotion,
+                "crisis": crisis,
             }
+            if crisis:
+                # 06 §10 / 07 §10: crisis turns never log the utterance text
+                rec["reply"] = "[crisis-script]"
+            else:
+                rec["heard"] = heard[:80]
+                rec["reply"] = reply[:80]
             self._record_turn(rec)
-            log.info(
-                "TURN %s dev=%s bytes=%d->%d llm=%.0fms tts_first=%sms tts_total=%.0fms wall=%.0fms heard=%r reply=%r",
-                turn, self.device, raw_bytes, len(trimmed), llm_ms,
-                round(first_ms) if first_ms is not None else None, t_tts, wall, heard, reply)
+            if crisis:
+                log.info("TURN %s dev=%s CRISIS channel=%s emotion=%s wall=%.0fms",
+                         turn, did, crisis_channel, emotion, wall)
+            else:
+                log.info(
+                    "TURN %s dev=%s bytes=%d->%d llm=%.0fms tts_first=%sms tts_total=%.0fms "
+                    "wall=%.0fms emotion=%s heard=%r reply=%r",
+                    turn, did, raw_bytes, len(trimmed), llm_ms,
+                    round(first_ms) if first_ms is not None else None, t_tts, wall,
+                    emotion, heard, reply)
 
     def _error(self, code: str, exc: Exception) -> None:
         if self.registry is not None:
             self.registry.bump_error()
         else:
-            from .metrics import bump_error
+            metrics.bump_error()
 
-            bump_error()
+
+# fallback runtime state for sessions without a registry (direct unit use)
+_RT_FALLBACK: dict[str, dict] = {}
+
+
+def _fallback_runtime(device_id: str) -> dict:
+    st = _RT_FALLBACK.get(device_id)
+    if st is None:
+        st = _RT_FALLBACK[device_id] = {}
+    return st

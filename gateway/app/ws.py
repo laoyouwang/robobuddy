@@ -70,6 +70,7 @@ class DeviceRegistry:
         self.cfg = cfg
         self.db = db
         self.conns: dict[str, DeviceConn] = {}   # device_id -> DeviceConn
+        self.runtime: dict[str, dict] = {}       # device_id -> dialog turn state
         self.started_at = time.time()
 
     # -- state -----------------------------------------------------------
@@ -106,6 +107,17 @@ class DeviceRegistry:
         """(bat, vbus, at) cached from the last hb, for the config page."""
         dc = self.conns.get(device_id)
         return dc.bat if dc is not None else None
+
+    # -- per-device runtime state for dialog (not persisted) --------------
+    def runtime_of(self, device_id: str) -> dict:
+        """In-memory turn state: emotion streak (PS-02) + Y-04 continuous timer."""
+        st = self.runtime.get(device_id)
+        if st is None:
+            st = self.runtime[device_id] = {}
+        return st
+
+    def drop_runtime(self, device_id: str) -> None:
+        self.runtime.pop(device_id, None)
 
     def offline(self, device_id: str, now: float | None = None,
                 after_s: float = 90.0) -> bool:
@@ -204,6 +216,11 @@ class WsServer:
             return None
         return self.cfg.snap()
 
+    # -- session ---------------------------------------------------------
+    def _new_session(self, conn, did: str) -> Session:
+        return Session(conn, did, registry=self.registry, cfg=self.cfg,
+                       db=self.db, history_turns=HISTORY_TURNS)
+
     # -- hello -----------------------------------------------------------
     def _hello_tx(self, conn, did: str, fw: str | None, proto: int,
                   token: str | None, today: str) -> dict:
@@ -244,7 +261,7 @@ class WsServer:
             lambda c: self._hello_tx(c, did, fw, proto, token, today)
         )
         dev = st["dev"]
-        sess = Session(conn, did, registry=self.registry, history_turns=HISTORY_TURNS)
+        sess = self._new_session(conn, did)
         dc.session = sess
         self.registry.attach(dc)
 
@@ -475,8 +492,7 @@ class WsServer:
                         await self._send(conn, {"type": "error", "code": "not_bound"})
                         continue
                     if dc.session is None:
-                        dc.session = Session(conn, dc.device_id, registry=self.registry,
-                                             history_turns=HISTORY_TURNS)
+                        dc.session = self._new_session(conn, dc.device_id)
                     sr = int(evt.get("sr") or 16000)
                     buf.clear()
                     t_start = time.monotonic()
@@ -487,8 +503,7 @@ class WsServer:
                         await self._send(conn, {"type": "error", "code": "not_bound"})
                         continue
                     if dc.session is None:
-                        dc.session = Session(conn, dc.device_id, registry=self.registry,
-                                             history_turns=HISTORY_TURNS)
+                        dc.session = self._new_session(conn, dc.device_id)
                     pcm = bytes(buf)
                     buf.clear()
                     if not pcm:

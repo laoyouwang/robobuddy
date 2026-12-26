@@ -81,6 +81,32 @@ def _check_hhmm(s: Any) -> bool:
     return 0 <= h <= 23 and 0 <= m <= 59
 
 
+def _hm_to_min(s: str) -> int:
+    return int(s[:2]) * 60 + int(s[3:])
+
+
+# ---------------------------------------------------------------- quiet hours
+def quiet_state(quiet_hours: dict | None, now_dt) -> tuple[str | None, dict]:
+    """Evaluate a quiet_hours tier at `now_dt` (already Asia/Shanghai, 06 11.30).
+
+    Segments are [start, end) and may wrap midnight (start > end). Returns
+    ("hard" | "remind" | None, quiet_hours_tier); hard wins over remind.
+    """
+    if not quiet_hours:
+        return None, {}
+    mins = now_dt.hour * 60 + now_dt.minute
+    mode: str | None = None
+    for seg in quiet_hours.get("segments") or []:
+        start, end = _hm_to_min(seg["start"]), _hm_to_min(seg["end"])
+        inside = (start <= mins < end) if start < end else (mins >= start or mins < end)
+        if not inside:
+            continue
+        if seg.get("mode") == "hard":
+            return "hard", quiet_hours
+        mode = "remind"
+    return mode, quiet_hours
+
+
 def validate(raw: dict) -> ConfigSnapshot:  # noqa: C901 - explicit schema checks are clearer
     _need(isinstance(raw, dict), "root must be a JSON object")
     required = (
@@ -103,6 +129,12 @@ def validate(raw: dict) -> ConfigSnapshot:  # noqa: C901 - explicit schema check
               f"audience_policies.{a}.prompt_layer must be string")
         _need(isinstance(ap[a].get("teen"), bool),
               f"audience_policies.{a}.teen must be bool")
+        if ap[a].get("y_02_style") is not None:
+            _need(isinstance(ap[a]["y_02_style"], str),
+                  f"audience_policies.{a}.y_02_style must be string")
+        if ap[a].get("y_06_privacy") is not None:
+            _need(isinstance(ap[a]["y_06_privacy"], bool),
+                  f"audience_policies.{a}.y_06_privacy must be bool")
         if ap[a].get("teen"):
             _need(isinstance(ap[a].get("y_04_minutes"), int) and ap[a]["y_04_minutes"] > 0,
                   f"audience_policies.{a}.y_04_minutes must be int > 0")
@@ -181,10 +213,19 @@ def validate(raw: dict) -> ConfigSnapshot:  # noqa: C901 - explicit schema check
     _need(isinstance(mem, dict), "memory must be object")
     for k in ("active_limit", "decay_days", "archive_days"):
         _need(isinstance(mem.get(k), int) and mem[k] > 0, f"memory.{k} must be int > 0")
+    _need(isinstance(mem.get("extract_model"), str) and mem["extract_model"],
+          "memory.extract_model must be non-empty string")
+    _need(isinstance(mem.get("dedupe_threshold"), (int, float))
+          and 0 < mem["dedupe_threshold"] <= 1,
+          "memory.dedupe_threshold must be number in (0, 1]")
     rec = mem.get("recall") or {}
     _need(isinstance(rec, dict), "memory.recall must be object")
     for k in ("keyword", "category", "importance"):
         _need(isinstance(rec.get(k), (int, float)), f"memory.recall.{k} must be number")
+    for k in ("top_k", "inject_max"):
+        _need(isinstance(rec.get(k), int) and rec[k] > 0, f"memory.recall.{k} must be int > 0")
+    if rec.get("m1_always") is not None:
+        _need(isinstance(rec["m1_always"], bool), "memory.recall.m1_always must be bool")
     cw = rec.get("category_weight") or {}
     _need(isinstance(cw, dict), "memory.recall.category_weight must be object")
 

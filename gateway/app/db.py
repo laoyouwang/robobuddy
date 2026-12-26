@@ -217,3 +217,24 @@ def mark_greet_if_new_day(conn: sqlite3.Connection, device_id: str, day: str) ->
         (day, device_id, day),
     )
     return cur.rowcount > 0
+
+
+# ---------------------------------------------------------------- usage_daily (Y-04)
+def get_usage(conn: sqlite3.Connection, device_id: str, day: str) -> int:
+    r = conn.execute(
+        "SELECT seconds FROM usage_daily WHERE device_id=? AND day=?", (device_id, day)
+    ).fetchone()
+    return int(r[0]) if r else 0
+
+
+def add_usage(conn: sqlite3.Connection, device_id: str, day: str, seconds: int) -> int:
+    """Accumulate today's interaction seconds and return the new total (Y-04)."""
+    seconds = max(0, int(seconds))
+    conn.execute(
+        "INSERT INTO usage_daily(device_id, day, seconds, updated_at) VALUES(?,?,?,?)"
+        " ON CONFLICT(device_id, day) DO UPDATE SET"
+        " seconds = seconds + excluded.seconds, updated_at = excluded.updated_at",
+        (device_id, day, seconds, now_utc()),
+    )
+    conn.commit()
+    return get_usage(conn, device_id, day)
