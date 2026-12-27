@@ -6,6 +6,9 @@
     (plaintext only returned once for `bind_ok`) + web session (24h cookie)
   * verify_web_session: cookie sid -> web_sessions -> active binding check
   * unbind: binding -> revoked, device -> unbound, cfg_ver += 1 (memory kept)
+  * device_clear: full wipe (06 11.20/11.26, 07 §5.2) -- profiles/memories/
+    crisis_events/assets/upload_logs/usage_daily/web_sessions deleted,
+    bindings -> cleared, device -> unbound/asset_ver=0/cfg_ver += 1
   * legacy_hint: revoked binding history + non-empty memories (06 11.41)
   * PairGuard: in-memory wrong-code counter (5 fails -> lock did 10 min)
 """
@@ -253,6 +256,55 @@ def unbind(conn, device_id: str, now_dt: datetime | None = None) -> dict:
     cfg_ver = dbmod.bump_cfg_ver(conn, device_id)
     log.info("unbind device=%s cfg_ver=%s (memory kept)", device_id, cfg_ver)
     return {"device_id": device_id, "cfg_ver": cfg_ver}
+
+
+def device_clear(conn, device_id: str, now_dt: datetime | None = None) -> dict:
+    """Device-side '清除设备' (06 11.20/11.26, doc/07 §5.2): full wipe, commits.
+
+    One transaction:
+      * DELETE profiles / memories / crisis_events (device_id)
+      * DELETE assets / upload_logs / usage_daily / web_sessions (device_id)
+        -- everything tied to the device except the binding audit trail
+      * bindings -> status='cleared', cleared_at=now (active/revoked rows kept
+        so the audit trail survives; legacy_hint ignores 'cleared')
+      * devices -> state='unbound', asset_ver=0, cfg_ver += 1
+      * unused pair_codes for the device are invalidated (used=1)
+    File directories (files/src|frames|packs/<did>) are removed by the caller
+    via `assets.delete_device_files`; the generated queues are cancelled by
+    `AssetService.cancel_device`.
+    Returns {"device_id", "cfg_ver", "cleared": {...counts...}}.
+    """
+    now_s = _iso_utc(now_dt or _now())
+    try:
+        counts: dict[str, int] = {}
+        for table in ("profiles", "memories", "crisis_events", "assets",
+                      "upload_logs", "usage_daily", "web_sessions"):
+            counts[table] = conn.execute(
+                f"DELETE FROM {table} WHERE device_id=?", (device_id,)
+            ).rowcount
+        counts["bindings"] = conn.execute(
+            "UPDATE bindings SET status='cleared', cleared_at=?"
+            " WHERE device_id=? AND status IN ('active','revoked')",
+            (now_s, device_id),
+        ).rowcount
+        counts["pair_codes"] = conn.execute(
+            "UPDATE pair_codes SET used=1 WHERE device_id=? AND used=0", (device_id,)
+        ).rowcount
+        if dbmod.get_device(conn, device_id) is None:
+            dbmod.upsert_device(conn, device_id)
+        conn.execute(
+            "UPDATE devices SET state='unbound', asset_ver=0, cfg_ver=cfg_ver+1"
+            " WHERE device_id=?",
+            (device_id,),
+        )
+        dev = dbmod.get_device(conn, device_id)
+        cfg_ver = int(dev["cfg_ver"]) if dev else 0
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    log.info("device_clear device=%s cfg_ver=%s cleared=%s", device_id, cfg_ver, counts)
+    return {"device_id": device_id, "cfg_ver": cfg_ver, "cleared": counts}
 
 
 def legacy_hint(conn, device_id: str) -> dict:

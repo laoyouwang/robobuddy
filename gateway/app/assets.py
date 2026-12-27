@@ -664,6 +664,36 @@ class AssetService:
         q = self._queues.get(did)
         return q.qsize() if q is not None else 0
 
+    async def cancel_device(self, did: str) -> int:
+        """P5 device_clear: stop the device's generation queue (07 §5.2 step 5).
+
+        Cancels the per-device worker task (an in-flight job is interrupted at
+        its next await), drains queued jobs, drops the queue/lock entries and
+        returns the number of discarded jobs. A job cancelled mid-flight leaves
+        its `assets` row behind -- `device_clear` deletes those rows in the same
+        transaction, so nothing is pushed for the cleared device.
+        """
+        q = self._queues.pop(did, None)
+        dropped = 0
+        if q is not None:
+            while True:
+                try:
+                    q.get_nowait()
+                    dropped += 1
+                except asyncio.QueueEmpty:
+                    break
+        w = self._workers.pop(did, None)
+        if w is not None and not w.done():
+            w.cancel()
+            try:
+                await w
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+        self._locks.pop(did, None)
+        if dropped or w is not None:
+            log.info("asset queue cancelled dev=%s dropped=%d", did, dropped)
+        return dropped
+
     # -- pipeline --------------------------------------------------------
     def _mark_tx(self, did: str, ver: int, state: str, **kw) -> None:
         def _w(conn):
@@ -1114,6 +1144,27 @@ def _unlink_tree(p: Path) -> None:
             shutil.rmtree(p, ignore_errors=True)
     except Exception:  # noqa: BLE001
         pass
+
+
+def delete_device_files(device_id: str) -> dict:
+    """P5 device_clear step 3 (07 §5.2): remove files/{src,frames,packs}/<did>.
+
+    Synchronous and best-effort (never raises); returns which directories were
+    removed so the caller can log it. Runs on the event loop after the DB
+    transaction commits -- the trees are small (a few MB at most).
+    """
+    sd = safe_did(device_id)
+    root = files_root()
+    removed: list[str] = []
+    for sub in (SRC_DIR_NAME, FRAMES_DIR_NAME, PACKS_DIR_NAME):
+        p = root / sub / sd
+        try:
+            if p.exists():
+                _unlink_tree(p)
+                removed.append(sub)
+        except Exception:  # noqa: BLE001
+            log.warning("delete_device_files failed sub=%s dev=%s", sub, device_id)
+    return {"removed": removed}
 
 
 def _older_than(ts: str, now: datetime, days: int) -> bool:

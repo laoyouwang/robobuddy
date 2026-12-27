@@ -52,7 +52,9 @@ CONFIG_PATH = os.environ.get("CONFIG_PATH") or str(DEFAULT_CONFIG_PATH)
 if not Path(CONFIG_PATH).exists() and (APP_DIR / "system_config.json").exists():
     # local/dev run: fall back to the copy shipped inside the package
     CONFIG_PATH = str(APP_DIR / "system_config.json")
-GW_HOST = os.environ.get("GW_HOST", "0.0.0.0")
+# P5 (doc/07 §2.1 / §11.6): wss terminates at Nginx, so the gateway binds
+# loopback by default; set GW_HOST=0.0.0.0 explicitly for direct-LAN firmware.
+GW_HOST = os.environ.get("GW_HOST", "127.0.0.1")
 GW_PORT = int(os.environ.get("GW_PORT", "8787"))
 API_HOST = os.environ.get("API_HOST", "127.0.0.1")
 API_PORT = int(os.environ.get("API_PORT", "8788"))
@@ -185,6 +187,10 @@ async def main() -> None:
                     log.info("asset file cleanup: %s", gc)
             except Exception:  # noqa: BLE001
                 log.exception("asset file cleanup failed")
+            try:
+                metrics.rotate_turns()  # P5: turns.jsonl 7-day retention (07 §3.3)
+            except Exception:  # noqa: BLE001
+                log.exception("turns rotation failed")
 
     hk_task = asyncio.create_task(_housekeeping())
 

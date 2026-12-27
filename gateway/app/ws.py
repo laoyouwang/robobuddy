@@ -14,7 +14,8 @@ P1 scope (doc/07 §5.1 §5.2, 06 §8):
     (07 §4.2), wired from ConfigManager.on_system_change in server.py.
 
 Plain-HTTP probes on the same port (no Upgrade header): /health, /stats.
-asset_get/asset_ack + RBA1 binary chunks land in P4; device_clear in P5.
+asset_get/asset_ack + RBA1 binary chunks landed in P4; device_clear/clear_ok
+in P5 (07 §5.2).
 """
 from __future__ import annotations
 
@@ -35,6 +36,7 @@ from . import metrics
 from .config import build_device_cfg, build_profile_patch, build_system_patch
 from .dialog import Session
 from .pairing import issue_pair_code
+from . import pairing as pairingmod
 
 log = logging.getLogger("gateway.ws")
 
@@ -385,6 +387,50 @@ class WsServer:
         ok = evt.get("ok")
         await self.assets.on_asset_ack(dc, ver, bool(ok) if ok is not None else False)
 
+    # -- device_clear (06 11.20/11.26, 07 §5.2) ---------------------------
+    async def _on_device_clear(self, dc: DeviceConn, evt: dict) -> bool:
+        """Full wipe from the device maintenance menu. Returns True when the
+        connection was closed (clear_ok sent) and the handler must stop."""
+        if dc.bound is not True:
+            await self._send(dc.conn, {"type": "error", "code": "not_bound"})
+            return False
+        did = dc.device_id
+        if not did or did == "unknown" or self.db is None:
+            await self._send(dc.conn, {"type": "error", "code": "not_bound"})
+            return False
+        # 1) stop in-flight work first: current turn + queued generation jobs
+        if dc.session is not None and dc.session.turn_task and not dc.session.turn_task.done():
+            dc.session.aborting = True
+            dc.session.turn_task.cancel()
+        if self.assets is not None:
+            try:
+                await self.assets.cancel_device(did)
+            except Exception:  # noqa: BLE001 - clearing must still proceed
+                log.exception("device_clear: asset cancel failed dev=%s", did)
+        # 2) DB transaction: wipe profiles/memories/crisis_events/assets/...,
+        #    bindings -> cleared, device -> unbound/asset_ver=0/cfg_ver+1
+        try:
+            res = await self.db.run(lambda c: pairingmod.device_clear(c, did))
+        except Exception:  # noqa: BLE001
+            log.exception("device_clear failed dev=%s", did)
+            await self._send(dc.conn, {"type": "error", "code": "clear_failed"})
+            return False
+        # 3) files: files/src|frames|packs/<did> (best-effort, never raises)
+        files = assetsmod.delete_device_files(did)
+        # 4) in-memory state: runtime + connection registry
+        self.registry.drop_runtime(did)
+        dc.bound = False
+        self.registry.detach(dc)
+        # 5) clear_ok then close; device wipes NVS and re-enters pairing
+        try:
+            await self._send(dc.conn, {"type": "clear_ok"})
+        except Exception:  # noqa: BLE001 - conn may have dropped already
+            pass
+        await _close_quietly(dc.conn, code=1000)
+        log.info("device_clear ok dev=%s cfg_ver=%s files=%s cleared=%s",
+                 did, res.get("cfg_ver"), files, res.get("cleared"))
+        return True
+
     # -- cfg push --------------------------------------------------------
     def _patch_for(self, snap, prof: dict) -> dict:
         """Full cfg_update patch (user block + system block) for a re-push."""
@@ -570,6 +616,9 @@ class WsServer:
                     await self._on_asset_get(dc, evt)
                 elif t == "asset_ack":
                     await self._on_asset_ack(dc, evt)
+                elif t == "device_clear":
+                    if await self._on_device_clear(dc, evt):
+                        break
                 elif t == "ping":
                     await self._send(conn, {"type": "pong", "ts": int(time.time() * 1000)})
                 elif t == "start":

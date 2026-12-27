@@ -514,7 +514,7 @@ class Session:
                     "wall=%.0fms emotion=%s heard=%r reply=%r",
                     turn, did, raw_bytes, len(trimmed), llm_ms,
                     round(first_ms) if first_ms is not None else None, t_tts, wall,
-                    emotion, heard, reply)
+                    emotion, heard[:80], reply[:80])
 
     def _error(self, code: str, exc: Exception) -> None:
         if self.registry is not None:
