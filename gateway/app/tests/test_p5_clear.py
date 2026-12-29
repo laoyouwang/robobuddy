@@ -416,6 +416,8 @@ def test_ws_device_clear_bound_full_flow(tmp_path, monkeypatch):
                 assert set(h2["cfg"]) == {"cfg_ver", "greet"}
                 pc = await _recv(c2)
                 assert pc["type"] == "pair_code" and pc["k"].isdigit()
+            # P5 fix: the unbound hello branch must NOT re-create a profiles row
+            assert _counts(db, did)["profiles"] == 0
         finally:
             await _ws_close(db, ws, svc)
 

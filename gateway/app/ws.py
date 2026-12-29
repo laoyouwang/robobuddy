@@ -240,7 +240,9 @@ class WsServer:
         binding = dbmod.verify_token(conn, did, token) if token else None
         bound = binding is not None
         dbmod.set_device_bound(conn, did, bound)
-        prof = dbmod.ensure_profile(conn, did)
+        # P5: an unbound device must not materialise a profiles row again
+        # (device_clear wipes profiles; minimal cfg only needs cfg_ver+greet).
+        prof = dbmod.ensure_profile(conn, did) if bound else dbmod.get_profile(conn, did)
         snap = self._snap()
         # 06 11.22: greet at most once per device per natural day
         greet = dbmod.mark_greet_if_new_day(conn, did, today) if (snap and bound) else False
