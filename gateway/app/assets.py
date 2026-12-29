@@ -300,19 +300,46 @@ def quota_left(snap, conn, did: str, now_dt: datetime | None = None) -> tuple[in
 
 
 # ---------------------------------------------------------------- review (AV-03)
+REVIEW_PROVIDERS = ("volc_content_safety", "mock")
+DEFAULT_MOCK_MARKER = "RBBLOCK"
+
+
+def mock_review(data: bytes, marker: bytes = DEFAULT_MOCK_MARKER.encode("ascii")
+                ) -> tuple[bool, str | None]:
+    """P5.1 virtual review (no external service).
+
+    Deterministic rule for flow testing: any upload whose raw bytes contain
+    `marker` (default `RBBLOCK`, e.g. appended after the JPEG EOI) is
+    rejected; everything else passes. Real violation checking arrives with the
+    Volcano provider -- switch `generation.review_provider` back to
+    `volc_content_safety` once credentials/relay exist.
+    """
+    if marker and marker in (data or b""):
+        return False, "mock_block"
+    return True, None
+
+
 async def review_image(http: aiohttp.ClientSession, snap, data: bytes,
                        mime: str = "image/jpeg") -> tuple[bool, str | None]:
     """Violation review (涉政/涉黄/暴恐). Returns (ok, reason).
 
-    MVP adapter: the provider is `generation.review_provider`
-    (`volc_content_safety`). Credentials are read from
-    `VOLC_ACCESS_KEY` / `VOLC_SECRET_KEY` (env) or
-    `VOLC_CONTENT_SAFETY_URL` for a relay endpoint. Without credentials an
-    error is raised -> the caller rejects the upload (fail-closed, never
-    silently lets an unreviewed image through).
+    `generation.review_provider` selects the adapter:
+      * `mock` -- virtual review, no network (see `mock_review`), for building
+        the full upload/generation flow before the real service is wired up;
+      * `volc_content_safety` -- real Volcano content safety; credentials come
+        from `VOLC_ACCESS_KEY` / `VOLC_SECRET_KEY` (env) or
+        `VOLC_CONTENT_SAFETY_URL` for a relay endpoint. Without credentials an
+        error is raised -> the caller rejects the upload (fail-closed, never
+        silently lets an unreviewed image through).
     """
-    prov = ((snap.generation if snap else {}) or {}).get("review_provider") \
-        or "volc_content_safety"
+    gen = (snap.generation if snap else {}) or {}
+    prov = gen.get("review_provider") or "volc_content_safety"
+    if prov == "mock":
+        marker = str(gen.get("review_mock_block_marker") or DEFAULT_MOCK_MARKER)
+        ok, reason = mock_review(data, marker.encode("utf-8", "ignore"))
+        if not ok:
+            log.info("mock review blocked upload marker=%s", marker)
+        return ok, reason
     if prov != "volc_content_safety":
         return True, None  # unknown/no-op provider configured -> no violation check
     ak = os.environ.get("VOLC_ACCESS_KEY", "").strip()

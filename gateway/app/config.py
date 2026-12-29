@@ -211,6 +211,14 @@ def validate(raw: dict) -> ConfigSnapshot:  # noqa: C901 - explicit schema check
             _need(isinstance(t, str) and t.strip() and len(t) <= 8,
                   f"generation.style_tags[{i}] must be a non-empty string <= 8 chars")
         _need(len(set(st)) == len(st), "generation.style_tags contains duplicates")
+    rp = gen.get("review_provider")
+    if rp is not None:
+        _need(isinstance(rp, str) and rp in ("volc_content_safety", "mock"),
+              "generation.review_provider must be 'volc_content_safety' or 'mock'")
+    rmk = gen.get("review_mock_block_marker")
+    if rmk is not None:
+        _need(isinstance(rmk, str) and 1 <= len(rmk) <= 32,
+              "generation.review_mock_block_marker must be a 1..32 char string")
 
     # S-08 security
     sec = raw["security"]

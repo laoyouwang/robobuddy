@@ -210,6 +210,8 @@ class WsServer:
             "db_ok": db_ok,
             "cfg_version": snap.config_version if snap else None,
             "config_error": getattr(self.cfg, "last_error", None) if self.cfg else None,
+            "review_provider": ((snap.generation or {}).get("review_provider")
+                                if snap else None),
         }
 
     # -- send helpers ----------------------------------------------------

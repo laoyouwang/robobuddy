@@ -600,3 +600,275 @@ def test_server_default_gw_host_is_loopback(monkeypatch):
     finally:
         monkeypatch.delenv("GW_HOST", raising=False)
         importlib.reload(servermod)
+
+
+# ---------------------------------------------------------------- P5.1 mock review
+def _mock_snap():
+    snap = _mgr().snap()
+    assert snap.generation.get("review_provider") == "mock"
+    return snap
+
+
+def test_mock_review_provider_passes_normal_and_blocks_marker(monkeypatch):
+    async def _go():
+        snap = _mock_snap()
+        jpg = _jpeg_bytes()
+        assert await assetmod.review_image(None, snap, jpg) == (True, None)
+        bad = jpg + b"RBBLOCK"
+        ok, reason = await assetmod.review_image(None, snap, bad)
+        assert ok is False and reason == "mock_block"
+        # marker placement inside the bytes also blocks (substring rule)
+        assert (await assetmod.review_image(None, snap, b"xxRBBLOCKyy"))[0] is False
+        # custom marker via config
+        from gateway.app.config import ConfigSnapshot  # noqa: F401
+        fake = type("S", (), {"generation": {"review_provider": "mock",
+                                             "review_mock_block_marker": "NOPE"}})()
+        assert await assetmod.review_image(None, fake, b"xxRBBLOCKyy") == (True, None)
+        assert (await assetmod.review_image(None, fake, b"xxNOPEyy"))[0] is False
+
+    _run(_go())
+
+
+def test_volc_provider_still_fails_closed_without_credentials(monkeypatch):
+    async def _go():
+        monkeypatch.delenv("VOLC_CONTENT_SAFETY_URL", raising=False)
+        monkeypatch.delenv("VOLC_ACCESS_KEY", raising=False)
+        monkeypatch.delenv("VOLC_SECRET_KEY", raising=False)
+        fake = type("S", (), {"generation": {"review_provider": "volc_content_safety"}})()
+        with pytest.raises(RuntimeError, match="review_unconfigured"):
+            await assetmod.review_image(None, fake, _jpeg_bytes())
+        # swarm: unknown provider keeps the old no-op behaviour (not used by config)
+        fake2 = type("S", (), {"generation": {"review_provider": "none"}})()
+        assert await assetmod.review_image(None, fake2, _jpeg_bytes()) == (True, None)
+
+    _run(_go())
+
+
+def test_config_validates_review_provider_and_marker():
+    mgr = _mgr()
+    raw = json.loads((APP_DIR / "system_config.json").read_text(encoding="utf-8"))
+    for bad in ("volc", "", 123):
+        raw["generation"]["review_provider"] = bad
+        with pytest.raises(cfgmod.ConfigError, match="review_provider"):
+            cfgmod.validate(raw)
+    raw["generation"]["review_provider"] = "mock"
+    raw["generation"]["review_mock_block_marker"] = "x" * 33
+    with pytest.raises(cfgmod.ConfigError, match="review_mock_block_marker"):
+        cfgmod.validate(raw)
+    raw["generation"]["review_mock_block_marker"] = ""
+    with pytest.raises(cfgmod.ConfigError, match="review_mock_block_marker"):
+        cfgmod.validate(raw)
+    del raw["generation"]["review_provider"]
+    del raw["generation"]["review_mock_block_marker"]
+    snap = cfgmod.validate(raw)
+    assert snap.generation.get("review_provider") is None  # legacy configs still load
+
+
+def test_upload_flow_with_mock_review_blocks_marker_and_keeps_state_clean(tmp_path, monkeypatch):
+    async def _go():
+        monkeypatch.setenv("GW_DATA_DIR", str(tmp_path / "data"))
+        db = _db(tmp_path)
+        mgr = _mgr()
+        svc = assetmod.AssetService(db=db, cfg=mgr)
+        # keep only the review adapter real; stub the generation calls
+        async def cartoon(http, snap, data, asset_type, tags=None):
+            return _png_bytes()
+
+        async def frame(http, snap, base_image, name, tags=None):
+            return _jpeg_bytes()
+
+        svc.cartoonize_fn = cartoon
+        svc.frame_fn = frame
+        try:
+            did = "esp32-mockrev"
+            jpg = _jpeg_bytes()
+            # blocked upload: 422 review_rejected, no rows, no files, no quota
+            res = await svc.handle_upload(did, snap=mgr.snap(), data=jpg + b"RBBLOCK",
+                                          asset_type="pet", consent=True, mime="image/jpeg")
+            assert res["ok"] is False
+            assert res["code"] == "review_rejected" and res["status"] == 422
+            assert "审核" in res["text"]
+            st = _counts(db, did)
+            assert st["assets"] == 0 and st["upload_logs"] == 0
+            assert not (assetmod.files_root() / "src" / assetmod.safe_did(did)).exists()
+            assert svc.pending(did) == 0
+            # normal upload passes mock review and completes the full pipeline
+            res2 = await svc.handle_upload(did, snap=mgr.snap(), data=jpg,
+                                           asset_type="pet", consent=True, mime="image/jpeg")
+            assert res2["ok"] is True and res2["asset_ver"] == 1
+            await svc._queues[did].join()
+            row = db.run_sync(lambda c: assetmod.get_asset_tx(c, did, 1))
+            assert row["state"] == "ready" and row["pack_sha"]
+            assert (assetmod.files_root() / "packs" / assetmod.safe_did(did) / "1.pack").exists()
+        finally:
+            await svc.stop()
+            db.close()
+
+    _run(_go())
+
+
+def test_health_reports_review_provider(tmp_path, monkeypatch):
+    async def _go():
+        import aiohttp
+        import aiohttp.web as web
+        from gateway.app import http_api as http_api_mod
+
+        monkeypatch.setenv("GW_DATA_DIR", str(tmp_path / "data"))
+        db = _db(tmp_path)
+        mgr = _mgr()
+        registry = wsmod.DeviceRegistry(cfg=mgr, db=db)
+        ws = wsmod.WsServer("127.0.0.1", 0, registry=registry, db=db, cfg=mgr, assets=None)
+        ws.assets = None
+        try:
+            ctx = {"db": db, "cfg": mgr, "registry": registry, "started_at": 0.0}
+            app = http_api_mod.build_api_app(ctx)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            port = site._server.sockets[0].getsockname()[1]
+            async with aiohttp.ClientSession() as s:
+                async with s.get(f"http://127.0.0.1:{port}/health") as r:
+                    j = await r.json()
+                assert r.status == 200 and j["review_provider"] == "mock", j
+            await runner.cleanup()
+        finally:
+            db.close()
+
+    _run(_go())
+
+
+# ---------------------------------------------------------------- P5.1 mock review
+def _mock_snap():
+    snap = _mgr().snap()
+    assert snap.generation.get("review_provider") == "mock"
+    return snap
+
+
+def test_mock_review_provider_passes_normal_and_blocks_marker(monkeypatch):
+    async def _go():
+        snap = _mock_snap()
+        jpg = _jpeg_bytes()
+        assert await assetmod.review_image(None, snap, jpg) == (True, None)
+        bad = jpg + b"RBBLOCK"
+        ok, reason = await assetmod.review_image(None, snap, bad)
+        assert ok is False and reason == "mock_block"
+        # marker placement inside the bytes also blocks (substring rule)
+        assert (await assetmod.review_image(None, snap, b"xxRBBLOCKyy"))[0] is False
+        # custom marker via config
+        from gateway.app.config import ConfigSnapshot  # noqa: F401
+        fake = type("S", (), {"generation": {"review_provider": "mock",
+                                             "review_mock_block_marker": "NOPE"}})()
+        assert await assetmod.review_image(None, fake, b"xxRBBLOCKyy") == (True, None)
+        assert (await assetmod.review_image(None, fake, b"xxNOPEyy"))[0] is False
+
+    _run(_go())
+
+
+def test_volc_provider_still_fails_closed_without_credentials(monkeypatch):
+    async def _go():
+        monkeypatch.delenv("VOLC_CONTENT_SAFETY_URL", raising=False)
+        monkeypatch.delenv("VOLC_ACCESS_KEY", raising=False)
+        monkeypatch.delenv("VOLC_SECRET_KEY", raising=False)
+        fake = type("S", (), {"generation": {"review_provider": "volc_content_safety"}})()
+        with pytest.raises(RuntimeError, match="review_unconfigured"):
+            await assetmod.review_image(None, fake, _jpeg_bytes())
+        # swarm: unknown provider keeps the old no-op behaviour (not used by config)
+        fake2 = type("S", (), {"generation": {"review_provider": "none"}})()
+        assert await assetmod.review_image(None, fake2, _jpeg_bytes()) == (True, None)
+
+    _run(_go())
+
+
+def test_config_validates_review_provider_and_marker():
+    mgr = _mgr()
+    raw = json.loads((APP_DIR / "system_config.json").read_text(encoding="utf-8"))
+    for bad in ("volc", "", 123):
+        raw["generation"]["review_provider"] = bad
+        with pytest.raises(cfgmod.ConfigError, match="review_provider"):
+            cfgmod.validate(raw)
+    raw["generation"]["review_provider"] = "mock"
+    raw["generation"]["review_mock_block_marker"] = "x" * 33
+    with pytest.raises(cfgmod.ConfigError, match="review_mock_block_marker"):
+        cfgmod.validate(raw)
+    raw["generation"]["review_mock_block_marker"] = ""
+    with pytest.raises(cfgmod.ConfigError, match="review_mock_block_marker"):
+        cfgmod.validate(raw)
+    del raw["generation"]["review_provider"]
+    del raw["generation"]["review_mock_block_marker"]
+    snap = cfgmod.validate(raw)
+    assert snap.generation.get("review_provider") is None  # legacy configs still load
+
+
+def test_upload_flow_with_mock_review_blocks_marker_and_keeps_state_clean(tmp_path, monkeypatch):
+    async def _go():
+        monkeypatch.setenv("GW_DATA_DIR", str(tmp_path / "data"))
+        db = _db(tmp_path)
+        mgr = _mgr()
+        svc = assetmod.AssetService(db=db, cfg=mgr)
+        # keep only the review adapter real; stub the generation calls
+        async def cartoon(http, snap, data, asset_type, tags=None):
+            return _png_bytes()
+
+        async def frame(http, snap, base_image, name, tags=None):
+            return _jpeg_bytes()
+
+        svc.cartoonize_fn = cartoon
+        svc.frame_fn = frame
+        try:
+            did = "esp32-mockrev"
+            jpg = _jpeg_bytes()
+            # blocked upload: 422 review_rejected, no rows, no files, no quota
+            res = await svc.handle_upload(did, snap=mgr.snap(), data=jpg + b"RBBLOCK",
+                                          asset_type="pet", consent=True, mime="image/jpeg")
+            assert res["ok"] is False
+            assert res["code"] == "review_rejected" and res["status"] == 422
+            assert "审核" in res["text"]
+            st = _counts(db, did)
+            assert st["assets"] == 0 and st["upload_logs"] == 0
+            assert not (assetmod.files_root() / "src" / assetmod.safe_did(did)).exists()
+            assert svc.pending(did) == 0
+            # normal upload passes mock review and completes the full pipeline
+            res2 = await svc.handle_upload(did, snap=mgr.snap(), data=jpg,
+                                           asset_type="pet", consent=True, mime="image/jpeg")
+            assert res2["ok"] is True and res2["asset_ver"] == 1
+            await svc._queues[did].join()
+            row = db.run_sync(lambda c: assetmod.get_asset_tx(c, did, 1))
+            assert row["state"] == "ready" and row["pack_sha"]
+            assert (assetmod.files_root() / "packs" / assetmod.safe_did(did) / "1.pack").exists()
+        finally:
+            await svc.stop()
+            db.close()
+
+    _run(_go())
+
+
+def test_health_reports_review_provider(tmp_path, monkeypatch):
+    async def _go():
+        import aiohttp
+        import aiohttp.web as web
+        from gateway.app import http_api as http_api_mod
+
+        monkeypatch.setenv("GW_DATA_DIR", str(tmp_path / "data"))
+        db = _db(tmp_path)
+        mgr = _mgr()
+        registry = wsmod.DeviceRegistry(cfg=mgr, db=db)
+        ws = wsmod.WsServer("127.0.0.1", 0, registry=registry, db=db, cfg=mgr, assets=None)
+        ws.assets = None
+        try:
+            ctx = {"db": db, "cfg": mgr, "registry": registry, "started_at": 0.0}
+            app = http_api_mod.build_api_app(ctx)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            port = site._server.sockets[0].getsockname()[1]
+            async with aiohttp.ClientSession() as s:
+                async with s.get(f"http://127.0.0.1:{port}/health") as r:
+                    j = await r.json()
+                assert r.status == 200 and j["review_provider"] == "mock", j
+            await runner.cleanup()
+        finally:
+            db.close()
+
+    _run(_go())

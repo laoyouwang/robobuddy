@@ -96,7 +96,8 @@
     "provider": "seedream",
     "style_tags": ["软萌Q版", "水彩手绘", "3D盲盒"],
     "prompt": "把图中的主体转成 Q 版写意卡通形象：大头小身、圆润可爱、线条干净、保留原有配色与标志性特征（如发型、毛色、配饰），透明或纯色背景，正面半身，暖色调。",
-    "review_provider": "volc_content_safety"
+    "review_provider": "mock",
+    "review_mock_block_marker": "RBBLOCK"
   },
   "security": {
     "pair_code_ttl_s": 300,

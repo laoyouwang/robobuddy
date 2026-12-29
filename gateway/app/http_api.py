@@ -235,10 +235,14 @@ async def health(request: web.Request) -> web.Response:
         db_ok = await db.run(lambda c: c.execute("SELECT 1").fetchone()[0] == 1)
     except Exception:  # noqa: BLE001
         db_ok = False
+    cfg = ctx.get("cfg")
+    snap = cfg.snap() if (cfg is not None and cfg.loaded()) else None
     return web.json_response({
         "ok": True, "service": "robobuddy-gateway", "api": True,
         "uptime_s": round(time.time() - ctx["started_at"]),
         "db_ok": db_ok, "online_devices": ctx["registry"].online_devices,
+        "review_provider": ((snap.generation or {}).get("review_provider")
+                            if snap else None),
     })
 
 
